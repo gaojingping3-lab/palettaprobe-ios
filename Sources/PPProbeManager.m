@@ -1,12 +1,32 @@
 #import "PPProbeManager.h"
+#import "PPStrokeEngine.h"
+#import "PPAIGenerator.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
+#import <PhotosUI/PhotosUI.h>
 
 static const NSInteger kPPProbeButtonTag = 987654;
 
+static NSString * const kPPPrefStyleKey = @"PalettaAI_DrawStyle";
+static NSString * const kPPPrefSpeedKey = @"PalettaAI_DrawSpeed";
+static NSString * const kPPPrefSizeKey  = @"PalettaAI_DrawSize";
+
+typedef NS_ENUM(NSInteger, PPDrawSpeed) {
+    PPDrawSpeedSlow = 0,     // 1 pt/tick (慢速观赏)
+    PPDrawSpeedNormal = 1,   // 2 pts/tick (标准画师)
+    PPDrawSpeedFast = 2      // 4 pts/tick (极速出片)
+};
+
+typedef NS_ENUM(NSInteger, PPDrawSize) {
+    PPDrawSizeSmall = 0,     // 小幅
+    PPDrawSizeMedium = 1,    // 标准
+    PPDrawSizeLarge = 2      // 大幅
+};
+
 @interface PPFloatingWindow : UIWindow
-@property (nonatomic, weak) UIView *passThroughTarget;
+@property (nonatomic, weak) UIView *floatingButton;
+@property (nonatomic, weak) UIView *statusBarView;
 @end
 
 @implementation PPFloatingWindow
@@ -16,8 +36,12 @@ static const NSInteger kPPProbeButtonTag = 987654;
     if (self.rootViewController.presentedViewController != nil) {
         return hit;
     }
-    if (self.passThroughTarget &&
-        (hit == self.passThroughTarget || [hit isDescendantOfView:self.passThroughTarget])) {
+    if (self.floatingButton && !self.floatingButton.hidden &&
+        (hit == self.floatingButton || [hit isDescendantOfView:self.floatingButton])) {
+        return hit;
+    }
+    if (self.statusBarView && !self.statusBarView.hidden &&
+        (hit == self.statusBarView || [hit isDescendantOfView:self.statusBarView])) {
         return hit;
     }
     return nil;
@@ -25,19 +49,36 @@ static const NSInteger kPPProbeButtonTag = 987654;
 
 @end
 
-@interface PPProbeManager ()
+@interface PPProbeManager () <PHPickerViewControllerDelegate>
 @property (nonatomic, strong) PPFloatingWindow *floatingWindow;
 @property (nonatomic, weak) UIButton *floatingButton;
 @property (nonatomic, weak) UIView *touchIndicatorView;
+
+// Live HUD bar while generating/drawing
+@property (nonatomic, weak) UIView *statusBarView;
+@property (nonatomic, weak) UILabel *statusLabel;
+@property (nonatomic, weak) UIButton *pauseButton;
+@property (nonatomic, weak) UIButton *stopButton;
+
 @property (nonatomic, weak) UIView *capturedCanvasView;
 @property (nonatomic, weak) UIWindow *capturedWindow;
 @property (nonatomic, strong) NSMutableArray<NSString *> *logs;
-@property (nonatomic, assign) BOOL isDrawingTest;
+
+// Preferences
+@property (nonatomic, assign) PPDrawStyle drawStyle;
+@property (nonatomic, assign) PPDrawSpeed drawSpeed;
+@property (nonatomic, assign) PPDrawSize drawSize;
+
+// Multi-stroke playback state
+@property (nonatomic, assign) BOOL isDrawing;
+@property (nonatomic, assign) BOOL isPaused;
 @property (nonatomic, strong) NSTimer *strokeTimer;
-@property (nonatomic, strong) NSArray<NSValue *> *strokePoints;
-@property (nonatomic, assign) NSInteger strokeIndex;
-@property (nonatomic, assign) BOOL useDirectViewDispatch;
+@property (nonatomic, strong) NSArray<NSArray<NSValue *> *> *allStrokes;
+@property (nonatomic, assign) NSInteger currentStrokeIdx;
+@property (nonatomic, assign) NSInteger currentPointIdx;
+@property (nonatomic, assign) NSInteger penLiftCooldown;
 @property (nonatomic, strong) UITouch *activeSyntheticTouch;
+@property (nonatomic, assign) BOOL touchIsDown;
 @end
 
 @implementation PPProbeManager
@@ -55,8 +96,11 @@ static const NSInteger kPPProbeButtonTag = 987654;
     self = [super init];
     if (self) {
         _logs = [NSMutableArray array];
-        [self appendLog:@"PalettaProbe v0.1.1 已注入 com.medibang.MediBangPro"];
-        [self appendLog:@"提示：请先进入画布，用手指随便画一笔，再点「探针」测试自动画线。"];
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        _drawStyle = [ud objectForKey:kPPPrefStyleKey] ? [ud integerForKey:kPPPrefStyleKey] : PPDrawStyleSketch;
+        _drawSpeed = [ud objectForKey:kPPPrefSpeedKey] ? [ud integerForKey:kPPPrefSpeedKey] : PPDrawSpeedNormal;
+        _drawSize  = [ud objectForKey:kPPPrefSizeKey]  ? [ud integerForKey:kPPPrefSizeKey]  : PPDrawSizeMedium;
+        [self appendLog:@"PalettaAI v1.0.0 已注入 com.medibang.MediBangPro"];
     }
     return self;
 }
@@ -67,8 +111,10 @@ static const NSInteger kPPProbeButtonTag = 987654;
         [self.logs removeObjectAtIndex:0];
     }
     [self.logs addObject:line];
-    NSLog(@"[PalettaProbe] %@", line);
+    NSLog(@"[PalettaAI] %@", line);
 }
+
+#pragma mark - Window & Canvas Discovery
 
 - (UIWindowScene *)activeWindowScene {
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
@@ -108,6 +154,49 @@ static const NSInteger kPPProbeButtonTag = 987654;
     return nil;
 }
 
+- (UIView *)findActiveCanvasView {
+    Class canvasCls = NSClassFromString(@"CALCanvasView");
+    if (self.capturedCanvasView && self.capturedCanvasView.window != nil && !self.capturedCanvasView.hidden) {
+        if (!canvasCls || [self.capturedCanvasView isKindOfClass:canvasCls]) {
+            return self.capturedCanvasView;
+        }
+    }
+
+    UIWindow *win = [self palettaMainWindow];
+    if (!win) return nil;
+
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:win];
+    while (queue.count > 0) {
+        UIView *cur = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if (cur.hidden || cur.alpha < 0.01) continue;
+        if (canvasCls && [cur isKindOfClass:canvasCls]) {
+            self.capturedCanvasView = cur;
+            self.capturedWindow = win;
+            return cur;
+        }
+        for (UIView *sub in cur.subviews) {
+            [queue addObject:sub];
+        }
+    }
+    return nil;
+}
+
+- (void)handleObservedTouch:(UITouch *)touch inWindow:(UIWindow *)window {
+    if (self.isDrawing) return;
+    if (!window || [window isKindOfClass:[PPFloatingWindow class]]) return;
+    if (touch.phase != UITouchPhaseBegan) return;
+    UIView *v = touch.view;
+    if (!v) return;
+    Class canvasCls = NSClassFromString(@"CALCanvasView");
+    if (canvasCls && [v isKindOfClass:canvasCls]) {
+        self.capturedCanvasView = v;
+        self.capturedWindow = window;
+    }
+}
+
+#pragma mark - Floating Overlay UI
+
 - (void)installOverlayIfNeeded {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.floatingWindow) {
@@ -117,12 +206,9 @@ static const NSInteger kPPProbeButtonTag = 987654;
         }
 
         UIWindowScene *ws = [self activeWindowScene];
-        PPFloatingWindow *fw = nil;
-        if (ws) {
-            fw = [[PPFloatingWindow alloc] initWithWindowScene:ws];
-        } else {
-            fw = [[PPFloatingWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-        }
+        PPFloatingWindow *fw = ws
+            ? [[PPFloatingWindow alloc] initWithWindowScene:ws]
+            : [[PPFloatingWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
         fw.windowLevel = UIWindowLevelAlert + 50;
         fw.backgroundColor = [UIColor clearColor];
 
@@ -130,11 +216,12 @@ static const NSInteger kPPProbeButtonTag = 987654;
         vc.view.backgroundColor = [UIColor clearColor];
         fw.rootViewController = vc;
 
+        // Floating draggable trigger pill
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
         btn.tag = kPPProbeButtonTag;
-        btn.frame = CGRectMake(16, 150, 56, 36);
+        btn.frame = CGRectMake(16, 180, 56, 36);
         btn.backgroundColor = [[UIColor systemIndigoColor] colorWithAlphaComponent:0.92];
-        [btn setTitle:@"探针" forState:UIControlStateNormal];
+        [btn setTitle:@"AI画" forState:UIControlStateNormal];
         [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         btn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
         btn.layer.cornerRadius = 18;
@@ -146,22 +233,66 @@ static const NSInteger kPPProbeButtonTag = 987654;
         [btn addTarget:self action:@selector(probeButtonTapped) forControlEvents:UIControlEventTouchUpInside];
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
         [btn addGestureRecognizer:pan];
-
         [vc.view addSubview:btn];
 
-        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 14, 14)];
-        dot.backgroundColor = [[UIColor systemRedColor] colorWithAlphaComponent:0.8];
-        dot.layer.cornerRadius = 7;
+        // Compact floating progress/control bar (hidden until active)
+        CGFloat screenW = fw.bounds.size.width;
+        CGFloat barW = MIN(310, screenW - 32);
+        UIView *bar = [[UIView alloc] initWithFrame:CGRectMake((screenW - barW) * 0.5, 58, barW, 40)];
+        bar.backgroundColor = [[UIColor colorWithRed:0.10 green:0.10 blue:0.14 alpha:0.92] colorWithAlphaComponent:0.92];
+        bar.layer.cornerRadius = 20;
+        bar.layer.shadowColor = [UIColor blackColor].CGColor;
+        bar.layer.shadowOpacity = 0.3;
+        bar.layer.shadowRadius = 6;
+        bar.layer.shadowOffset = CGSizeMake(0, 2);
+        bar.hidden = YES;
+
+        UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, barW - 122, 40)];
+        lbl.textColor = [UIColor whiteColor];
+        lbl.font = [UIFont monospacedDigitSystemFontOfSize:12.5 weight:UIFontWeightSemibold];
+        lbl.text = @"准备中...";
+        [bar addSubview:lbl];
+
+        UIButton *pauseBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        pauseBtn.frame = CGRectMake(barW - 104, 6, 46, 28);
+        pauseBtn.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.9];
+        pauseBtn.layer.cornerRadius = 14;
+        [pauseBtn setTitle:@"暂停" forState:UIControlStateNormal];
+        [pauseBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        pauseBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
+        [pauseBtn addTarget:self action:@selector(togglePauseTapped) forControlEvents:UIControlEventTouchUpInside];
+        [bar addSubview:pauseBtn];
+
+        UIButton *stopBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        stopBtn.frame = CGRectMake(barW - 52, 6, 44, 28);
+        stopBtn.backgroundColor = [[UIColor systemRedColor] colorWithAlphaComponent:0.9];
+        stopBtn.layer.cornerRadius = 14;
+        [stopBtn setTitle:@"停止" forState:UIControlStateNormal];
+        [stopBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        stopBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
+        [stopBtn addTarget:self action:@selector(stopDrawingTapped) forControlEvents:UIControlEventTouchUpInside];
+        [bar addSubview:stopBtn];
+
+        [vc.view addSubview:bar];
+
+        // Subtle red pen-tip indicator dot
+        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)];
+        dot.backgroundColor = [[UIColor systemRedColor] colorWithAlphaComponent:0.75];
+        dot.layer.cornerRadius = 5;
         dot.userInteractionEnabled = NO;
         dot.hidden = YES;
         [vc.view addSubview:dot];
 
-        fw.passThroughTarget = btn;
-        // Show floating window without stealing keyWindow from Paletta
+        fw.floatingButton = btn;
+        fw.statusBarView = bar;
         fw.hidden = NO;
 
         self.floatingWindow = fw;
         self.floatingButton = btn;
+        self.statusBarView = bar;
+        self.statusLabel = lbl;
+        self.pauseButton = pauseBtn;
+        self.stopButton = stopBtn;
         self.touchIndicatorView = dot;
     });
 }
@@ -178,109 +309,23 @@ static const NSInteger kPPProbeButtonTag = 987654;
     [pan setTranslation:CGPointZero inView:v.superview];
 }
 
-- (void)handleObservedTouch:(UITouch *)touch inWindow:(UIWindow *)window {
-    if (self.isDrawingTest) return;
-    if (!window || [window isKindOfClass:[PPFloatingWindow class]]) return;
-    if (touch.phase != UITouchPhaseBegan) return;
-    UIView *v = touch.view;
-    if (!v) return;
-    if (v.tag == kPPProbeButtonTag || [v isDescendantOfView:self.floatingButton]) return;
-
-    CGRect bounds = v.bounds;
-    if (bounds.size.width > 200 && bounds.size.height > 200) {
-        BOOL changed = (self.capturedCanvasView != v);
-        self.capturedCanvasView = v;
-        self.capturedWindow = window;
-        if (changed) {
-            [self inspectCanvasView:v];
-        }
-    }
+- (void)showStatusText:(NSString *)text showControls:(BOOL)showControls {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.statusBarView.hidden = NO;
+        self.statusLabel.text = text;
+        self.pauseButton.hidden = !showControls;
+        self.stopButton.hidden = !showControls;
+    });
 }
 
-- (void)inspectCanvasView:(UIView *)v {
-    [self appendLog:@"=== 捕获到画布触摸 ==="];
-    [self appendLog:[NSString stringWithFormat:@"View 类名: %@", NSStringFromClass([v class])]];
-    [self appendLog:[NSString stringWithFormat:@"Layer 类名: %@", NSStringFromClass([v.layer class])]];
-    [self appendLog:[NSString stringWithFormat:@"Frame: %@", NSStringFromCGRect(v.frame)]];
-
-    NSMutableArray *supers = [NSMutableArray array];
-    Class cls = [v class];
-    while (cls && cls != [NSObject class]) {
-        [supers addObject:NSStringFromClass(cls)];
-        cls = class_getSuperclass(cls);
-    }
-    [self appendLog:[NSString stringWithFormat:@"继承链: %@", [supers componentsJoinedByString:@" -> "]]];
-
-    NSMutableArray *grNames = [NSMutableArray array];
-    UIView *cur = v;
-    int depth = 0;
-    while (cur && depth < 4) {
-        for (UIGestureRecognizer *gr in cur.gestureRecognizers) {
-            [grNames addObject:[NSString stringWithFormat:@"%@(on %@)", NSStringFromClass([gr class]), NSStringFromClass([cur class])]];
-        }
-        cur = cur.superview;
-        depth++;
-    }
-    [self appendLog:[NSString stringWithFormat:@"手势识别器(%lu): %@", (unsigned long)grNames.count, grNames.count ? [grNames componentsJoinedByString:@", "] : @"无"]];
-
-    Class vCls = [v class];
-    BOOL hasBegan = class_getInstanceMethod(vCls, @selector(touchesBegan:withEvent:)) != class_getInstanceMethod([UIView class], @selector(touchesBegan:withEvent:));
-    BOOL hasMoved = class_getInstanceMethod(vCls, @selector(touchesMoved:withEvent:)) != class_getInstanceMethod([UIView class], @selector(touchesMoved:withEvent:));
-    BOOL hasEnded = class_getInstanceMethod(vCls, @selector(touchesEnded:withEvent:)) != class_getInstanceMethod([UIView class], @selector(touchesEnded:withEvent:));
-    [self appendLog:[NSString stringWithFormat:@"重写 touchesBegan=%d Moved=%d Ended=%d", hasBegan, hasMoved, hasEnded]];
-
-    unsigned int mCount = 0;
-    Method *methods = class_copyMethodList(vCls, &mCount);
-    NSMutableArray *interesting = [NSMutableArray array];
-    for (unsigned int i = 0; i < mCount; i++) {
-        NSString *selName = NSStringFromSelector(method_getName(methods[i]));
-        NSString *lower = selName.lowercaseString;
-        if ([lower containsString:@"touch"] || [lower containsString:@"draw"] ||
-            [lower containsString:@"stroke"] || [lower containsString:@"brush"] ||
-            [lower containsString:@"color"] || [lower containsString:@"point"] ||
-            [lower containsString:@"canvas"] || [lower containsString:@"pen"]) {
-            [interesting addObject:selName];
-            if (interesting.count >= 20) break;
-        }
-    }
-    if (methods) free(methods);
-    [self appendLog:[NSString stringWithFormat:@"关键方法(%lu/%u): %@", (unsigned long)interesting.count, mCount, interesting.count ? [interesting componentsJoinedByString:@", "] : @"无"]];
+- (void)hideStatusBar {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.statusBarView.hidden = YES;
+        self.touchIndicatorView.hidden = YES;
+    });
 }
 
-- (void)scanWindowHierarchy {
-    UIWindow *win = [self palettaMainWindow];
-    if (!win) {
-        [self appendLog:@"未找到活跃窗口"];
-        return;
-    }
-    [self appendLog:@"=== 扫描大尺寸视图(>=200pt) ==="];
-    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:win];
-    int found = 0;
-    while (queue.count > 0 && found < 25) {
-        UIView *cur = queue.firstObject;
-        [queue removeObjectAtIndex:0];
-        if (cur.tag == kPPProbeButtonTag) continue;
-        if (cur.bounds.size.width >= 200 && cur.bounds.size.height >= 200 && !cur.hidden && cur.alpha > 0.01) {
-            NSString *clsName = NSStringFromClass([cur class]);
-            if (![clsName hasPrefix:@"UI"] && ![clsName hasPrefix:@"_UI"]) {
-                [self appendLog:[NSString stringWithFormat:@"• %@ (Layer:%@) %@", clsName, NSStringFromClass([cur.layer class]), NSStringFromCGRect(cur.frame)]];
-                found++;
-                if (!self.capturedCanvasView || self.capturedCanvasView.window == nil) {
-                    self.capturedCanvasView = cur;
-                    self.capturedWindow = win;
-                }
-            }
-        }
-        for (UIView *sub in cur.subviews) {
-            [queue addObject:sub];
-        }
-    }
-    if (found == 0) {
-        [self appendLog:@"未找到非 UIKit 前缀的大视图，请先进入画布页并用手指画一笔。"];
-    }
-}
-
-#pragma mark - Synthetic Touch Drawing Test
+#pragma mark - Synthetic Touch Dispatch (Verified Method B on CALCanvasView)
 
 - (UITouch *)createSyntheticTouchAtWindowPoint:(CGPoint)pt inView:(UIView *)view window:(UIWindow *)window phase:(UITouchPhase)phase {
     UITouch *touch = [[UITouch alloc] init];
@@ -379,127 +424,318 @@ static const NSInteger kPPProbeButtonTag = 987654;
     return event;
 }
 
-- (void)startDrawTestDirectView:(BOOL)directView {
-    if (self.isDrawingTest) return;
-    if (self.capturedCanvasView && self.capturedCanvasView.window == nil) {
-        self.capturedCanvasView = nil;
-    }
-    if (!self.capturedCanvasView) {
-        [self scanWindowHierarchy];
-    }
+- (void)liftActiveTouchIfNeeded {
+    if (!self.touchIsDown || !self.activeSyntheticTouch) return;
     UIView *canvas = self.capturedCanvasView;
-    UIWindow *win = (canvas.window && ![canvas.window isKindOfClass:[PPFloatingWindow class]]) ? canvas.window : [self palettaMainWindow];
-    if (!canvas || !win) {
-        [self appendLog:@"未捕获到画布视图！请先在画布上用手指画一笔再试。"];
-        [self showLogAlert];
-        return;
+    if (canvas && canvas.window) {
+        UIEvent *ev = [self touchesEventWithTouch:self.activeSyntheticTouch];
+        NSSet *set = [NSSet setWithObject:self.activeSyntheticTouch];
+        @try {
+            [canvas touchesEnded:set withEvent:ev];
+        } @catch (NSException *ex) {}
     }
-
-    CGRect canvasInWin = [canvas convertRect:canvas.bounds toView:win];
-    CGPoint center = CGPointMake(CGRectGetMidX(canvasInWin), CGRectGetMidY(canvasInWin));
-    CGFloat radius = MIN(canvasInWin.size.width, canvasInWin.size.height) * 0.22;
-    if (radius < 40) radius = 60;
-
-    NSMutableArray<NSValue *> *pts = [NSMutableArray array];
-    for (int i = 0; i <= 24; i++) {
-        CGFloat t = (CGFloat)i / 24.0;
-        CGFloat x = center.x - radius + (2.0 * radius * t);
-        CGFloat y = center.y - radius + (2.0 * radius * t);
-        [pts addObject:[NSValue valueWithCGPoint:CGPointMake(x, y)]];
-    }
-
-    self.strokePoints = [pts copy];
-    self.strokeIndex = 0;
-    self.useDirectViewDispatch = directView;
-    self.isDrawingTest = YES;
-    self.capturedWindow = win;
-
-    [self appendLog:[NSString stringWithFormat:@"开始测试画线(%@) 目标:%@ 中心:(%.0f,%.0f)",
-                     directView ? @"方式B:直接调View" : @"方式A:Window派发",
-                     NSStringFromClass([canvas class]), center.x, center.y]];
-
-    UITouch *probeT = [[UITouch alloc] init];
-    [self appendLog:[NSString stringWithFormat:@"iOS17 UITouch 接口检查: loc=%d phase=%d ts=%d win=%d view=%d",
-                     [probeT respondsToSelector:NSSelectorFromString(@"_setLocationInWindow:resetPrevious:")],
-                     [probeT respondsToSelector:NSSelectorFromString(@"_setPhase:")],
-                     [probeT respondsToSelector:NSSelectorFromString(@"_setTimestamp:")],
-                     [probeT respondsToSelector:NSSelectorFromString(@"_setWindow:")],
-                     [probeT respondsToSelector:NSSelectorFromString(@"_setView:")]]];
-
-    self.strokeTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
-                                                        target:self
-                                                      selector:@selector(stepSyntheticStroke)
-                                                      userInfo:nil
-                                                       repeats:YES];
+    self.touchIsDown = NO;
+    self.activeSyntheticTouch = nil;
 }
 
-- (void)stepSyntheticStroke {
-    UIView *canvas = self.capturedCanvasView;
-    UIWindow *win = self.capturedWindow ?: [self palettaMainWindow];
-    if (!canvas || !win || self.strokeIndex >= (NSInteger)self.strokePoints.count) {
-        [self finishSyntheticStroke];
+#pragma mark - Drawing Pipeline
+
+- (CGRect)safeDrawRectForCanvas:(UIView *)canvas inWindow:(UIWindow *)win {
+    CGRect r = [canvas convertRect:canvas.bounds toView:win];
+    CGFloat ratio = (self.drawSize == PPDrawSizeSmall) ? 0.56 : ((self.drawSize == PPDrawSizeLarge) ? 0.90 : 0.76);
+    CGFloat side = MIN(r.size.width * ratio, r.size.height * (ratio * 0.62));
+    if (side < 120) side = 160;
+    CGFloat cx = CGRectGetMidX(r);
+    CGFloat cy = CGRectGetMidY(r) - 10.0;
+    return CGRectMake(cx - side * 0.5, cy - side * 0.5, side, side);
+}
+
+- (void)beginDrawingImage:(UIImage *)image sourceLabel:(NSString *)sourceLabel {
+    UIView *canvas = [self findActiveCanvasView];
+    UIWindow *win = (canvas.window && ![canvas.window isKindOfClass:[PPFloatingWindow class]]) ? canvas.window : [self palettaMainWindow];
+    if (!canvas || !win) {
+        [self showSimpleAlert:@"未检测到画布" message:@"请先打开或新建一个画布页面，再点「AI画」。"];
         return;
     }
 
-    CGPoint pt = [self.strokePoints[self.strokeIndex] CGPointValue];
-    if (self.touchIndicatorView) {
-        self.touchIndicatorView.hidden = NO;
-        self.touchIndicatorView.center = pt;
+    if (self.isDrawing) {
+        [self stopDrawingTapped];
     }
 
-    UITouchPhase phase;
-    if (self.strokeIndex == 0) {
-        phase = UITouchPhaseBegan;
-        self.activeSyntheticTouch = [self createSyntheticTouchAtWindowPoint:pt inView:canvas window:win phase:phase];
-    } else if (self.strokeIndex == (NSInteger)self.strokePoints.count - 1) {
-        phase = UITouchPhaseEnded;
-        [self updateSyntheticTouch:self.activeSyntheticTouch toWindowPoint:pt phase:phase];
-    } else {
-        phase = UITouchPhaseMoved;
-        [self updateSyntheticTouch:self.activeSyntheticTouch toWindowPoint:pt phase:phase];
+    CGRect drawRect = [self safeDrawRectForCanvas:canvas inWindow:win];
+    PPDrawStyle style = self.drawStyle;
+    [self showStatusText:@"正在提取画师笔画..." showControls:NO];
+    [self appendLog:[NSString stringWithFormat:@"开始解析图片(%@) 风格:%ld 区域:%@", sourceLabel, (long)style, NSStringFromCGRect(drawRect)]];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray<NSArray<NSValue *> *> *strokes = [PPStrokeEngine strokesFromImage:image drawRect:drawRect style:style];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (strokes.count == 0) {
+                [self hideStatusBar];
+                [self showSimpleAlert:@"未提取到有效线条" message:@"这张图对比度太低或几乎全白，请换一张清晰一点的图片，或切换为「精细素描」模式重试。"];
+                return;
+            }
+            [self appendLog:[NSString stringWithFormat:@"提取完成：共 %lu 笔，开始逐笔绘制", (unsigned long)strokes.count]];
+            self.capturedCanvasView = canvas;
+            self.capturedWindow = win;
+            self.allStrokes = strokes;
+            self.currentStrokeIdx = 0;
+            self.currentPointIdx = 0;
+            self.penLiftCooldown = 0;
+            self.isDrawing = YES;
+            self.isPaused = NO;
+            self.touchIsDown = NO;
+            [self.pauseButton setTitle:@"暂停" forState:UIControlStateNormal];
+            [self showStatusText:[NSString stringWithFormat:@"第 1/%lu 笔 · 0%%", (unsigned long)strokes.count] showControls:YES];
+
+            [self.strokeTimer invalidate];
+            self.strokeTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
+                                                                target:self
+                                                              selector:@selector(playbackTick)
+                                                              userInfo:nil
+                                                               repeats:YES];
+        });
+    });
+}
+
+- (void)playbackTick {
+    if (!self.isDrawing || self.isPaused) return;
+
+    UIView *canvas = self.capturedCanvasView;
+    UIWindow *win = self.capturedWindow ?: [self palettaMainWindow];
+    if (!canvas || !canvas.window || !win) {
+        [self finishDrawingWithMessage:@"画布已关闭，绘制停止"];
+        return;
     }
 
-    UIEvent *event = [self touchesEventWithTouch:self.activeSyntheticTouch];
-    NSSet<UITouch *> *touchSet = self.activeSyntheticTouch ? [NSSet setWithObject:self.activeSyntheticTouch] : [NSSet set];
+    if (self.penLiftCooldown > 0) {
+        self.penLiftCooldown--;
+        return;
+    }
 
-    @try {
-        if (self.useDirectViewDispatch) {
+    NSInteger pointsPerTick = (self.drawSpeed == PPDrawSpeedSlow) ? 1 : ((self.drawSpeed == PPDrawSpeedFast) ? 4 : 2);
+
+    for (NSInteger step = 0; step < pointsPerTick; step++) {
+        if (self.currentStrokeIdx >= (NSInteger)self.allStrokes.count) {
+            [self finishDrawingWithMessage:@"绘制完成！"];
+            return;
+        }
+
+        NSArray<NSValue *> *stroke = self.allStrokes[self.currentStrokeIdx];
+        if (stroke.count < 2) {
+            self.currentStrokeIdx++;
+            self.currentPointIdx = 0;
+            continue;
+        }
+
+        CGPoint pt = [stroke[self.currentPointIdx] CGPointValue];
+        if (self.touchIndicatorView) {
+            self.touchIndicatorView.hidden = NO;
+            self.touchIndicatorView.center = pt;
+        }
+
+        UITouchPhase phase;
+        if (self.currentPointIdx == 0) {
+            phase = UITouchPhaseBegan;
+            self.activeSyntheticTouch = [self createSyntheticTouchAtWindowPoint:pt inView:canvas window:win phase:phase];
+            self.touchIsDown = YES;
+        } else if (self.currentPointIdx == (NSInteger)stroke.count - 1) {
+            phase = UITouchPhaseEnded;
+            [self updateSyntheticTouch:self.activeSyntheticTouch toWindowPoint:pt phase:phase];
+        } else {
+            phase = UITouchPhaseMoved;
+            [self updateSyntheticTouch:self.activeSyntheticTouch toWindowPoint:pt phase:phase];
+        }
+
+        UIEvent *event = [self touchesEventWithTouch:self.activeSyntheticTouch];
+        NSSet<UITouch *> *touchSet = self.activeSyntheticTouch ? [NSSet setWithObject:self.activeSyntheticTouch] : [NSSet set];
+
+        @try {
             if (phase == UITouchPhaseBegan) {
                 [canvas touchesBegan:touchSet withEvent:event];
             } else if (phase == UITouchPhaseMoved) {
                 [canvas touchesMoved:touchSet withEvent:event];
             } else {
                 [canvas touchesEnded:touchSet withEvent:event];
+                self.touchIsDown = NO;
+                self.activeSyntheticTouch = nil;
             }
-        } else {
-            if (event) {
-                [win sendEvent:event];
-            }
+        } @catch (NSException *ex) {
+            [self appendLog:[NSString stringWithFormat:@"绘制派发异常: %@", ex.reason]];
+            [self stopDrawingTapped];
+            return;
         }
-    } @catch (NSException *ex) {
-        [self appendLog:[NSString stringWithFormat:@"派发触摸异常: %@", ex.reason]];
-        [self finishSyntheticStroke];
+
+        self.currentPointIdx++;
+        if (self.currentPointIdx >= (NSInteger)stroke.count) {
+            self.currentStrokeIdx++;
+            self.currentPointIdx = 0;
+            self.penLiftCooldown = (self.drawSpeed == PPDrawSpeedFast) ? 1 : 2;
+            NSUInteger total = self.allStrokes.count;
+            NSInteger pct = total > 0 ? (NSInteger)((self.currentStrokeIdx * 100) / total) : 100;
+            self.statusLabel.text = [NSString stringWithFormat:@"第 %ld/%lu 笔 · %ld%%",
+                                     (long)MIN(self.currentStrokeIdx, (NSInteger)total),
+                                     (unsigned long)total,
+                                     (long)pct];
+            break;
+        }
+    }
+}
+
+- (void)togglePauseTapped {
+    if (!self.isDrawing) return;
+    self.isPaused = !self.isPaused;
+    if (self.isPaused) {
+        [self liftActiveTouchIfNeeded];
+        // Resume cleanly from start of next stroke if mid-stroke was lifted
+        if (self.currentPointIdx > 0) {
+            self.currentPointIdx = 0;
+            self.currentStrokeIdx++;
+        }
+        [self.pauseButton setTitle:@"继续" forState:UIControlStateNormal];
+        self.touchIndicatorView.hidden = YES;
+    } else {
+        [self.pauseButton setTitle:@"暂停" forState:UIControlStateNormal];
+    }
+}
+
+- (void)stopDrawingTapped {
+    [self liftActiveTouchIfNeeded];
+    [self.strokeTimer invalidate];
+    self.strokeTimer = nil;
+    self.isDrawing = NO;
+    self.isPaused = NO;
+    self.allStrokes = nil;
+    [self hideStatusBar];
+    [self appendLog:@"用户手动停止绘制"];
+}
+
+- (void)finishDrawingWithMessage:(NSString *)msg {
+    [self liftActiveTouchIfNeeded];
+    [self.strokeTimer invalidate];
+    self.strokeTimer = nil;
+    self.isDrawing = NO;
+    self.isPaused = NO;
+    self.allStrokes = nil;
+    self.touchIndicatorView.hidden = YES;
+    [self appendLog:msg];
+    [self showStatusText:msg showControls:NO];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.isDrawing) {
+            [self hideStatusBar];
+        }
+    });
+}
+
+#pragma mark - PHPickerViewControllerDelegate
+
+- (void)openPhotoPicker {
+    if (![self findActiveCanvasView]) {
+        [self showSimpleAlert:@"请先进入画布" message:@"当前不在画布页面，请先新建或打开一个画布后再选图。"];
+        return;
+    }
+    PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+    config.selectionLimit = 1;
+    config.filter = [PHPickerFilter imagesFilter];
+
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
+    picker.delegate = self;
+    [[self presenterViewController] presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    PHPickerResult *first = results.firstObject;
+    if (!first) return;
+
+    NSItemProvider *provider = first.itemProvider;
+    if ([provider canLoadObjectOfClass:[UIImage class]]) {
+        [provider loadObjectOfClass:[UIImage class] completionHandler:^(__kindof id<NSItemProviderReading> object, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIImage *img = [object isKindOfClass:[UIImage class]] ? (UIImage *)object : nil;
+                if (img) {
+                    [self beginDrawingImage:img sourceLabel:@"相册图片"];
+                } else {
+                    [self showSimpleAlert:@"读取图片失败" message:error.localizedDescription ?: @"无法加载所选图片"];
+                }
+            });
+        }];
+    }
+}
+
+#pragma mark - AI Prompt & Settings UI
+
+- (void)openAIPromptDialog {
+    if (![self findActiveCanvasView]) {
+        [self showSimpleAlert:@"请先进入画布" message:@"当前不在画布页面，请先新建或打开一个画布后再用 AI 画画。"];
+        return;
+    }
+    if ([PPAIGenerator apiKey].length == 0) {
+        [self openAPISettingsWithHint:@"首次使用 AI 文生图，请先填入 API Key（例如硅基流动免费 Flux Key 或 OpenAI Key）。"];
         return;
     }
 
-    self.strokeIndex++;
-    if (self.strokeIndex >= (NSInteger)self.strokePoints.count) {
-        [self finishSyntheticStroke];
-    }
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"AI 一句话画画"
+                                                                message:@"输入你想画的画面，AI 生成干净画稿后会自动在画布上一笔一笔画出来："
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"例如：戴墨镜的柴犬、二次元白发少女";
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+
+    [ac addAction:[UIAlertAction actionWithTitle:@"开始 AI 作画" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *prompt = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (prompt.length == 0) return;
+
+        [self showStatusText:@"AI 正在构思生图..." showControls:NO];
+        [self appendLog:[NSString stringWithFormat:@"请求 AI 生图：%@", prompt]];
+        [PPAIGenerator generateImageWithPrompt:prompt style:self.drawStyle completion:^(UIImage *image, NSString *errorMessage) {
+            if (image) {
+                [self beginDrawingImage:image sourceLabel:[NSString stringWithFormat:@"AI:%@", prompt]];
+            } else {
+                [self hideStatusBar];
+                [self showSimpleAlert:@"AI 生图失败" message:errorMessage ?: @"未知错误"];
+            }
+        }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [[self presenterViewController] presentViewController:ac animated:YES completion:nil];
 }
 
-- (void)finishSyntheticStroke {
-    [self.strokeTimer invalidate];
-    self.strokeTimer = nil;
-    self.activeSyntheticTouch = nil;
-    self.isDrawingTest = NO;
-    if (self.touchIndicatorView) {
-        self.touchIndicatorView.hidden = YES;
-    }
-    [self appendLog:@"测试画线执行完毕！请看画布上是否出现一条斜线。"];
+- (void)openAPISettingsWithHint:(NSString *)hint {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"AI 接口设置"
+                                                                message:hint ?: @"兼容 OpenAI / 硅基流动 / 各类中转站 /v1/images/generations 接口："
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"API 地址";
+        tf.text = [PPAIGenerator apiURL];
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"API Key (sk-...)";
+        tf.text = [PPAIGenerator apiKey];
+        tf.secureTextEntry = YES;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"模型名 (如 black-forest-labs/FLUX.1-schnell)";
+        tf.text = [PPAIGenerator modelName];
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+
+    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        if (ac.textFields.count >= 3) {
+            [PPAIGenerator setApiURL:ac.textFields[0].text];
+            [PPAIGenerator setApiKey:ac.textFields[1].text];
+            [PPAIGenerator setModelName:ac.textFields[2].text];
+            [self appendLog:@"已更新 AI 接口配置"];
+        }
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [[self presenterViewController] presentViewController:ac animated:YES completion:nil];
 }
 
-#pragma mark - Probe Menu UI
+#pragma mark - Main Menu & Preferences
 
 - (UIViewController *)presenterViewController {
     UIViewController *vc = self.floatingWindow.rootViewController;
@@ -512,42 +748,84 @@ static const NSInteger kPPProbeButtonTag = 987654;
     return vc;
 }
 
-- (void)probeButtonTapped {
-    [self showProbeMenu];
+- (void)showSimpleAlert:(NSString *)title message:(NSString *)msg {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+    [[self presenterViewController] presentViewController:ac animated:YES completion:nil];
 }
 
-- (void)showProbeMenu {
+- (NSString *)styleName {
+    switch (self.drawStyle) {
+        case PPDrawStyleLineArt:  return @"漫画线稿";
+        case PPDrawStyleDetailed: return @"精细素描";
+        default:                  return @"素描排线";
+    }
+}
+
+- (NSString *)speedName {
+    switch (self.drawSpeed) {
+        case PPDrawSpeedSlow: return @"慢速观赏";
+        case PPDrawSpeedFast: return @"极速出片";
+        default:              return @"标准画师";
+    }
+}
+
+- (NSString *)sizeName {
+    switch (self.drawSize) {
+        case PPDrawSizeSmall: return @"小幅";
+        case PPDrawSizeLarge: return @"大幅";
+        default:              return @"标准";
+    }
+}
+
+- (void)probeButtonTapped {
+    [self showMainMenu];
+}
+
+- (void)showMainMenu {
     UIViewController *top = [self presenterViewController];
     if (!top) return;
 
-    if (self.capturedCanvasView && self.capturedCanvasView.window == nil) {
-        self.capturedCanvasView = nil;
-    }
-    NSString *canvasDesc = self.capturedCanvasView ? NSStringFromClass([self.capturedCanvasView class]) : @"未捕获（请先在画布手画一笔）";
-    NSString *msg = [NSString stringWithFormat:@"当前画布：%@\n\n选择测试项：", canvasDesc];
+    BOOL hasCanvas = ([self findActiveCanvasView] != nil);
+    NSString *statusLine = hasCanvas ? @"画布已就绪 (CALCanvasView)" : @"未检测到画布（请先进入画布页）";
+    NSString *msg = [NSString stringWithFormat:@"%@\n画风：%@ ｜ 速度：%@ ｜ 尺寸：%@",
+                     statusLine, [self styleName], [self speedName], [self sizeName]];
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PalettaProbe 探针 v0.1.1"
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PalettaAI v1.0"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"测试画线（方式A：Window 派发）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self startDrawTestDirectView:NO];
-        });
+    [sheet addAction:[UIAlertAction actionWithTitle:@"从相册选图 → 自动逐笔手绘" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self openPhotoPicker];
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"测试画线（方式B：直接调用画布 View）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self startDrawTestDirectView:YES];
-        });
+    [sheet addAction:[UIAlertAction actionWithTitle:@"AI 一句话生图 → 自动逐笔手绘" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self openAIPromptDialog];
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"扫描当前页面视图层级" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self scanWindowHierarchy];
-        [self showLogAlert];
+    [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"切换画风（当前：%@）", [self styleName]] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        self.drawStyle = (self.drawStyle + 1) % 3;
+        [[NSUserDefaults standardUserDefaults] setInteger:self.drawStyle forKey:kPPPrefStyleKey];
+        [self showMainMenu];
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"查看并复制探针日志" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"切换速度（当前：%@）", [self speedName]] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        self.drawSpeed = (self.drawSpeed + 1) % 3;
+        [[NSUserDefaults standardUserDefaults] setInteger:self.drawSpeed forKey:kPPPrefSpeedKey];
+        [self showMainMenu];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"切换画幅尺寸（当前：%@）", [self sizeName]] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        self.drawSize = (self.drawSize + 1) % 3;
+        [[NSUserDefaults standardUserDefaults] setInteger:self.drawSize forKey:kPPPrefSizeKey];
+        [self showMainMenu];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"AI 接口设置（API Key / 模型）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self openAPISettingsWithHint:nil];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"查看调试日志" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self showLogAlert];
     }]];
 
@@ -562,10 +840,10 @@ static const NSInteger kPPProbeButtonTag = 987654;
     if (!top) return;
 
     NSString *fullLog = [self.logs componentsJoinedByString:@"\n"];
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"探针日志"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"PalettaAI 日志"
                                                                 message:fullLog
                                                          preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"一键复制全部日志" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [ac addAction:[UIAlertAction actionWithTitle:@"一键复制" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [UIPasteboard generalPasteboard].string = fullLog;
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];

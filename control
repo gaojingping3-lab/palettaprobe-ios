@@ -1,8 +1,8 @@
 Package: com.axs.palettaprobe
-Name: PalettaProbe
-Version: 0.1.1
+Name: PalettaAI
+Version: 1.0.0
 Architecture: iphoneos-arm64
-Description: 绘爆 Paletta 画布视图类名探测与模拟触摸画线测试探针
+Description: 绘爆 Paletta AI 逐笔手绘插件（支持相册选图、AI 文生图、漫画线稿与素描排线自动绘制）
 Maintainer: axs
 Author: axs
 Section: Tweaks
