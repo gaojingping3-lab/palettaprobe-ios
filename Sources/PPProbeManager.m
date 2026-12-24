@@ -98,7 +98,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         _drawStyle = [ud objectForKey:kPPPrefStyleKey] ? [ud integerForKey:kPPPrefStyleKey] : PPDrawStyleLineArt;
         _drawSpeed = [ud objectForKey:kPPPrefSpeedKey] ? [ud integerForKey:kPPPrefSpeedKey] : PPDrawSpeedFast;
         _drawSize  = [ud objectForKey:kPPPrefSizeKey]  ? [ud integerForKey:kPPPrefSizeKey]  : PPDrawSizeMedium;
-        [self appendLog:@"PalettaAI v1.1.1 精绘+接口探测版 已注入 com.medibang.MediBangPro"];
+        [self appendLog:@"PalettaAI v1.1.2 精准补扫+滑块测试版 已注入 com.medibang.MediBangPro"];
     }
     return self;
 }
@@ -794,7 +794,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     NSString *msg = [NSString stringWithFormat:@"%@\n画风：%@ ｜ 速度：%@ ｜ 尺寸：%@",
                      statusLine, [self styleName], [self speedName], [self sizeName]];
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PalettaAI v1.1.1"
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PalettaAI v1.1.2"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
@@ -828,8 +828,12 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         [self openAPISettingsWithHint:nil];
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"扫描颜色/粗细/笔刷接口（彩色版准备）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [sheet addAction:[UIAlertAction actionWithTitle:@"精准补扫：全局换色+滑块参数（自动复制）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self scanBrushAndColorAPIs];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"实测：自动把画笔粗细改成 30%" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self testAutoAdjustBrushSlider];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"查看调试日志" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
@@ -858,37 +862,45 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 }
 
 
-#pragma mark - Brush / Color / Size Runtime Scanner (for v2.0 Full-Color Auto-Control)
+#pragma mark - Targeted v1.1.2 Color / Brush / Slider Deep Scanner
 
-- (NSArray<NSString *> *)interestingMethodsForClass:(Class)cls limit:(NSUInteger)limit {
+- (NSArray<NSString *> *)allMethodsForClass:(Class)cls filterKeywords:(NSArray<NSString *> *)kws limit:(NSUInteger)limit {
     if (!cls) return @[];
     NSMutableArray<NSString *> *res = [NSMutableArray array];
-    NSArray<NSString *> *kws = @[@"color", @"brush", @"size", @"width", @"radius", @"opac", @"alpha", @"pen", @"tool", @"slider", @"value", @"select", @"change", @"shared", @"current", @"active", @"set", @"rgb", @"hsv", @"hsb", @"layer"];
 
-    // Class methods (singletons / managers)
     Class meta = object_getClass((id)cls);
     unsigned int cmCount = 0;
     Method *cmethods = class_copyMethodList(meta, &cmCount);
     for (unsigned int i = 0; i < cmCount && res.count < limit; i++) {
         NSString *sel = NSStringFromSelector(method_getName(cmethods[i]));
-        NSString *low = sel.lowercaseString;
-        if ([low containsString:@"shared"] || [low containsString:@"instance"] || [low containsString:@"default"] || [low containsString:@"current"] || [low containsString:@"manager"]) {
+        if (kws.count == 0) {
             [res addObject:[NSString stringWithFormat:@"+%@", sel]];
+        } else {
+            NSString *low = sel.lowercaseString;
+            for (NSString *kw in kws) {
+                if ([low containsString:kw]) {
+                    [res addObject:[NSString stringWithFormat:@"+%@", sel]];
+                    break;
+                }
+            }
         }
     }
     if (cmethods) free(cmethods);
 
-    // Instance methods
     unsigned int mCount = 0;
     Method *methods = class_copyMethodList(cls, &mCount);
     for (unsigned int i = 0; i < mCount && res.count < limit; i++) {
         NSString *sel = NSStringFromSelector(method_getName(methods[i]));
-        NSString *low = sel.lowercaseString;
-        if ([low hasPrefix:@".cxx"] || [low hasPrefix:@"_"] || [low hasPrefix:@"init"]) continue;
-        for (NSString *kw in kws) {
-            if ([low containsString:kw]) {
-                [res addObject:[NSString stringWithFormat:@"-%@", sel]];
-                break;
+        if ([sel hasPrefix:@".cxx"]) continue;
+        if (kws.count == 0) {
+            [res addObject:[NSString stringWithFormat:@"-%@", sel]];
+        } else {
+            NSString *low = sel.lowercaseString;
+            for (NSString *kw in kws) {
+                if ([low containsString:kw]) {
+                    [res addObject:[NSString stringWithFormat:@"-%@", sel]];
+                    break;
+                }
             }
         }
     }
@@ -896,87 +908,108 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     return res;
 }
 
+- (UIView *)findViewOfClassNameContaining:(NSString *)substr inView:(UIView *)root {
+    if (!root) return nil;
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:root];
+    while (q.count > 0) {
+        UIView *cur = q.firstObject;
+        [q removeObjectAtIndex:0];
+        if ([NSStringFromClass([cur class]) containsString:substr]) {
+            return cur;
+        }
+        for (UIView *sub in cur.subviews) [q addObject:sub];
+    }
+    return nil;
+}
+
+- (void)testAutoAdjustBrushSlider {
+    UIWindow *win = [self palettaMainWindow];
+    UIView *sizeBox = [self findViewOfClassNameContaining:@"CALProCanvasBrushSizeSlider" inView:win];
+    if (!sizeBox) {
+        [self showSimpleAlert:@"未找到粗细滑块" message:@"请确保当前在画布页面内。"];
+        return;
+    }
+    SEL sliderSel = NSSelectorFromString(@"slider");
+    if (![sizeBox respondsToSelector:sliderSel]) {
+        [self showSimpleAlert:@"无 slider 属性" message:@"未能读取粗细滑块内部控件。"];
+        return;
+    }
+    id sliderObj = ((id (*)(id, SEL))objc_msgSend)(sizeBox, sliderSel);
+    if (![sliderObj isKindOfClass:[UISlider class]]) {
+        [self showSimpleAlert:@"类型不匹配" message:[NSString stringWithFormat:@"slider 实际类型：%@", NSStringFromClass([sliderObj class])]];
+        return;
+    }
+    UISlider *s = (UISlider *)sliderObj;
+    float oldVal = s.value;
+    float targetVal = s.minimumValue + (s.maximumValue - s.minimumValue) * 0.30f;
+    [s setValue:targetVal animated:YES];
+    [s sendActionsForControlEvents:UIControlEventValueChanged];
+    NSString *msg = [NSString stringWithFormat:@"滑块范围: %.2f ~ %.2f\n原值: %.2f -> 新值: %.2f\n请看左下角画笔粗细数字有没有跟着变！",
+                     s.minimumValue, s.maximumValue, oldVal, targetVal];
+    [self showSimpleAlert:@"粗细滑块测试完成" message:msg];
+}
+
 - (void)scanBrushAndColorAPIs {
     NSMutableArray<NSString *> *out = [NSMutableArray array];
-    [out addObject:@"=== PalettaAI v1.1.1 颜色/粗细/笔刷接口扫描 ==="];
+    [out addObject:@"=== PalettaAI v1.1.2 全局换色与画笔引擎精准补扫 ==="];
 
-    // 1. Responder chain from CALCanvasView
-    UIView *canvas = [self findActiveCanvasView];
-    if (canvas) {
-        [out addObject:@"--- 1. 画布响应链 ---"];
-        UIResponder *resp = canvas;
-        int depth = 0;
-        while (resp && depth < 7) {
-            NSString *cName = NSStringFromClass([resp class]);
-            if (![cName hasPrefix:@"UI"] && ![cName hasPrefix:@"_UI"]) {
-                NSArray *ms = [self interestingMethodsForClass:[resp class] limit:18];
-                [out addObject:[NSString stringWithFormat:@"[%d] %@ -> %@", depth, cName, ms.count ? [ms componentsJoinedByString:@", "] : @"(无公开ObjC方法)"]];
-            }
-            resp = resp.nextResponder;
-            depth++;
-        }
-    } else {
-        [out addObject:@"未找到 CALCanvasView（请确保在画布页内扫描）"];
-    }
-
-    // 2. Live UI controls on screen (sliders, color pickers, tool slots)
+    // 1. Slider value ranges
     UIWindow *win = [self palettaMainWindow];
-    if (win) {
-        [out addObject:@"--- 2. 画布页控件实例 ---"];
-        NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:win];
-        NSMutableSet<NSString *> *seenCls = [NSMutableSet set];
-        while (queue.count > 0) {
-            UIView *cur = queue.firstObject;
-            [queue removeObjectAtIndex:0];
-            NSString *cName = NSStringFromClass([cur class]);
-            NSString *low = cName.lowercaseString;
-            if (([low containsString:@"slider"] || [low containsString:@"color"] ||
-                 [low containsString:@"brush"] || [low containsString:@"tool"] ||
-                 [low containsString:@"pen"] || [low containsString:@"palette"]) &&
-                ![seenCls containsObject:cName]) {
-                [seenCls addObject:cName];
-                NSArray *ms = [self interestingMethodsForClass:[cur class] limit:15];
-                [out addObject:[NSString stringWithFormat:@"• %@ frame=%@ -> %@", cName, NSStringFromCGRect(cur.frame), ms.count ? [ms componentsJoinedByString:@", "] : @"(无ObjC方法)"]];
-            }
-            for (UIView *sub in cur.subviews) {
-                [queue addObject:sub];
-            }
+    UIView *sizeBox = [self findViewOfClassNameContaining:@"CALProCanvasBrushSizeSlider" inView:win];
+    UIView *opacBox = [self findViewOfClassNameContaining:@"CALProCanvasBrushOpacitySlider" inView:win];
+    SEL sliderSel = NSSelectorFromString(@"slider");
+    if (sizeBox && [sizeBox respondsToSelector:sliderSel]) {
+        UISlider *s = ((id (*)(id, SEL))objc_msgSend)(sizeBox, sliderSel);
+        if ([s isKindOfClass:[UISlider class]]) {
+            [out addObject:[NSString stringWithFormat:@"SizeSlider: min=%.2f max=%.2f cur=%.2f targets=%@",
+                            s.minimumValue, s.maximumValue, s.value, s.allTargets]];
+        }
+    }
+    if (opacBox && [opacBox respondsToSelector:sliderSel]) {
+        UISlider *s = ((id (*)(id, SEL))objc_msgSend)(opacBox, sliderSel);
+        if ([s isKindOfClass:[UISlider class]]) {
+            [out addObject:[NSString stringWithFormat:@"OpacitySlider: min=%.2f max=%.2f cur=%.2f",
+                            s.minimumValue, s.maximumValue, s.value]];
         }
     }
 
-    // 3. Main binary ObjC classes related to brush / color / canvas / tool
-    [out addObject:@"--- 3. 主程序关键类 ---"];
+    // 2. Full color/brush/size methods of CALCanvasViewManager, CALBrushManager, CALBrushEntity
+    NSArray<NSString *> *coreClasses = @[@"CALCanvasViewManager", @"CALBrushManager", @"CALBrushEntity", @"CALProCanvasViewController", @"MediBang_Pro.CALProCanvasViewController"];
+    NSArray<NSString *> *coreKws = @[@"color", @"rgb", @"hsv", @"brush", @"size", @"width", @"opac", @"alpha", @"pen", @"tool", @"main", @"sub", @"fore", @"back", @"current", @"select", @"set"];
+    [out addObject:@"--- 核心类方法 ---"];
+    for (NSString *cName in coreClasses) {
+        Class c = NSClassFromString(cName);
+        if (!c) continue;
+        NSArray *ms = [self allMethodsForClass:c filterKeywords:coreKws limit:40];
+        [out addObject:[NSString stringWithFormat:@"* %@ (%lu): %@", cName, (unsigned long)ms.count, [ms componentsJoinedByString:@", "]]];
+    }
+
+    // 3. Scan ALL classes in main binary for global Color / Paint / Draw / Tool / Document managers
+    [out addObject:@"--- 全局 Color/Paint/Engine 管理类 ---"];
     const char *execPath = [NSBundle mainBundle].executablePath.UTF8String;
     if (execPath) {
         unsigned int clsCount = 0;
         const char **clsNames = objc_copyClassNamesForImage(execPath, &clsCount);
         int matched = 0;
+        NSArray<NSString *> *colorKws = @[@"setcolor", @"maincolor", @"subcolor", @"forecolor", @"foregroundcolor", @"brushcolor", @"currentcolor", @"setred", @"setrgb", @"setbrush", @"setsize", @"setwidth", @"setalpha", @"setopacity", @"shared"];
         for (unsigned int i = 0; i < clsCount && matched < 45; i++) {
             NSString *name = [NSString stringWithUTF8String:clsNames[i]];
-            NSString *low = name.lowercaseString;
-            if ([low containsString:@"brush"] || [low containsString:@"colorpicker"] ||
-                [low containsString:@"colormanager"] || [low containsString:@"palette"] ||
-                [low containsString:@"canvasview"] || [low containsString:@"canvascontroller"] ||
-                [low containsString:@"penmanager"] || [low containsString:@"toolmanager"] ||
-                [low containsString:@"verticalslider"]) {
-                Class c = NSClassFromString(name);
-                NSArray *ms = [self interestingMethodsForClass:c limit:12];
-                if (ms.count > 0) {
-                    [out addObject:[NSString stringWithFormat:@"* %@: %@", name, [ms componentsJoinedByString:@", "]]];
-                    matched++;
-                }
+            if ([name hasPrefix:@"_Tt"] || [name containsString:@"Cell"] || [name containsString:@"Button"] || [name containsString:@"ViewController"]) continue;
+            Class c = NSClassFromString(name);
+            NSArray *ms = [self allMethodsForClass:c filterKeywords:colorKws limit:12];
+            if (ms.count >= 2) {
+                [out addObject:[NSString stringWithFormat:@"# %@: %@", name, [ms componentsJoinedByString:@", "]]];
+                matched++;
             }
         }
         if (clsNames) free(clsNames);
-        [out addObject:[NSString stringWithFormat:@"共扫描主程序类 %u 个，命中带方法类 %d 个", clsCount, matched]];
     }
 
     NSString *report = [out componentsJoinedByString:@"\n"];
     [UIPasteboard generalPasteboard].string = report;
-    [self appendLog:[NSString stringWithFormat:@"接口扫描完成(%lu字符)，已自动复制到剪贴板", (unsigned long)report.length]];
 
-    NSString *preview = report.length > 900 ? [[report substringToIndex:900] stringByAppendingString:@"\n...(完整结果已全部复制到剪贴板)"] : report;
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"扫描完成（已自动复制）"
+    NSString *preview = report.length > 900 ? [[report substringToIndex:900] stringByAppendingString:@"\n...(完整结果已自动复制到剪贴板)"] : report;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"补扫完成（已自动复制）"
                                                                 message:preview
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"再次复制全部" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
