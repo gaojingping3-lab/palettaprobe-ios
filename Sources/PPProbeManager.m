@@ -5,8 +5,30 @@
 
 static const NSInteger kPPProbeButtonTag = 987654;
 
+@interface PPFloatingWindow : UIWindow
+@property (nonatomic, weak) UIView *passThroughTarget;
+@end
+
+@implementation PPFloatingWindow
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (self.rootViewController.presentedViewController != nil) {
+        return hit;
+    }
+    if (self.passThroughTarget &&
+        (hit == self.passThroughTarget || [hit isDescendantOfView:self.passThroughTarget])) {
+        return hit;
+    }
+    return nil;
+}
+
+@end
+
 @interface PPProbeManager ()
+@property (nonatomic, strong) PPFloatingWindow *floatingWindow;
 @property (nonatomic, weak) UIButton *floatingButton;
+@property (nonatomic, weak) UIView *touchIndicatorView;
 @property (nonatomic, weak) UIView *capturedCanvasView;
 @property (nonatomic, weak) UIWindow *capturedWindow;
 @property (nonatomic, strong) NSMutableArray<NSString *> *logs;
@@ -33,8 +55,8 @@ static const NSInteger kPPProbeButtonTag = 987654;
     self = [super init];
     if (self) {
         _logs = [NSMutableArray array];
-        [self appendLog:@"PalettaProbe v0.1.0 已注入 com.medibang.MediBangPro"];
-        [self appendLog:@"提示：请先在画布上用手指随便画一笔，探针会自动捕获画布类名，再点「探针」测试自动画线。"];
+        [self appendLog:@"PalettaProbe v0.1.1 已注入 com.medibang.MediBangPro"];
+        [self appendLog:@"提示：请先进入画布，用手指随便画一笔，再点「探针」测试自动画线。"];
     }
     return self;
 }
@@ -48,40 +70,76 @@ static const NSInteger kPPProbeButtonTag = 987654;
     NSLog(@"[PalettaProbe] %@", line);
 }
 
-- (UIWindow *)activeKeyWindow {
+- (UIWindowScene *)activeWindowScene {
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (scene.activationState == UISceneActivationStateForegroundActive &&
             [scene isKindOfClass:[UIWindowScene class]]) {
-            UIWindowScene *ws = (UIWindowScene *)scene;
-            for (UIWindow *w in ws.windows) {
-                if (w.isKeyWindow && !w.hidden) return w;
-            }
-            if (ws.windows.firstObject) return ws.windows.firstObject;
+            return (UIWindowScene *)scene;
         }
     }
-    return [UIApplication sharedApplication].windows.firstObject;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            return (UIWindowScene *)scene;
+        }
+    }
+    return nil;
+}
+
+- (UIWindow *)palettaMainWindow {
+    UIWindowScene *ws = [self activeWindowScene];
+    NSArray<UIWindow *> *windows = ws ? ws.windows : [UIApplication sharedApplication].windows;
+
+    for (UIWindow *w in windows) {
+        if ([w isKindOfClass:[PPFloatingWindow class]]) continue;
+        if (w.isKeyWindow && !w.hidden && w.windowLevel == UIWindowLevelNormal) {
+            return w;
+        }
+    }
+    for (UIWindow *w in windows) {
+        if ([w isKindOfClass:[PPFloatingWindow class]]) continue;
+        if (!w.hidden && w.windowLevel == UIWindowLevelNormal) {
+            return w;
+        }
+    }
+    for (UIWindow *w in windows) {
+        if ([w isKindOfClass:[PPFloatingWindow class]]) continue;
+        if (!w.hidden) return w;
+    }
+    return nil;
 }
 
 - (void)installOverlayIfNeeded {
     dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindow *win = [self activeKeyWindow];
-        if (!win) return;
-        UIView *existing = [win viewWithTag:kPPProbeButtonTag];
-        if (existing) {
-            [win bringSubviewToFront:existing];
+        if (self.floatingWindow) {
+            self.floatingWindow.hidden = NO;
+            self.floatingWindow.windowLevel = UIWindowLevelAlert + 50;
             return;
         }
 
+        UIWindowScene *ws = [self activeWindowScene];
+        PPFloatingWindow *fw = nil;
+        if (ws) {
+            fw = [[PPFloatingWindow alloc] initWithWindowScene:ws];
+        } else {
+            fw = [[PPFloatingWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+        }
+        fw.windowLevel = UIWindowLevelAlert + 50;
+        fw.backgroundColor = [UIColor clearColor];
+
+        UIViewController *vc = [[UIViewController alloc] init];
+        vc.view.backgroundColor = [UIColor clearColor];
+        fw.rootViewController = vc;
+
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
         btn.tag = kPPProbeButtonTag;
-        btn.frame = CGRectMake(16, 120, 56, 36);
-        btn.backgroundColor = [[UIColor systemIndigoColor] colorWithAlphaComponent:0.9];
+        btn.frame = CGRectMake(16, 150, 56, 36);
+        btn.backgroundColor = [[UIColor systemIndigoColor] colorWithAlphaComponent:0.92];
         [btn setTitle:@"探针" forState:UIControlStateNormal];
         [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         btn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
         btn.layer.cornerRadius = 18;
         btn.layer.shadowColor = [UIColor blackColor].CGColor;
-        btn.layer.shadowOpacity = 0.25;
+        btn.layer.shadowOpacity = 0.28;
         btn.layer.shadowRadius = 4;
         btn.layer.shadowOffset = CGSizeMake(0, 2);
 
@@ -89,8 +147,22 @@ static const NSInteger kPPProbeButtonTag = 987654;
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
         [btn addGestureRecognizer:pan];
 
-        [win addSubview:btn];
+        [vc.view addSubview:btn];
+
+        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 14, 14)];
+        dot.backgroundColor = [[UIColor systemRedColor] colorWithAlphaComponent:0.8];
+        dot.layer.cornerRadius = 7;
+        dot.userInteractionEnabled = NO;
+        dot.hidden = YES;
+        [vc.view addSubview:dot];
+
+        fw.passThroughTarget = btn;
+        // Show floating window without stealing keyWindow from Paletta
+        fw.hidden = NO;
+
+        self.floatingWindow = fw;
         self.floatingButton = btn;
+        self.touchIndicatorView = dot;
     });
 }
 
@@ -98,18 +170,22 @@ static const NSInteger kPPProbeButtonTag = 987654;
     UIView *v = pan.view;
     if (!v || !v.superview) return;
     CGPoint trans = [pan translationInView:v.superview];
-    v.center = CGPointMake(v.center.x + trans.x, v.center.y + trans.y);
+    CGPoint next = CGPointMake(v.center.x + trans.x, v.center.y + trans.y);
+    CGRect bounds = v.superview.bounds;
+    next.x = MAX(28, MIN(bounds.size.width - 28, next.x));
+    next.y = MAX(60, MIN(bounds.size.height - 60, next.y));
+    v.center = next;
     [pan setTranslation:CGPointZero inView:v.superview];
 }
 
 - (void)handleObservedTouch:(UITouch *)touch inWindow:(UIWindow *)window {
     if (self.isDrawingTest) return;
+    if (!window || [window isKindOfClass:[PPFloatingWindow class]]) return;
     if (touch.phase != UITouchPhaseBegan) return;
     UIView *v = touch.view;
     if (!v) return;
     if (v.tag == kPPProbeButtonTag || [v isDescendantOfView:self.floatingButton]) return;
 
-    // Ignore small toolbar buttons; prefer large drawing surfaces (width > 200 && height > 200)
     CGRect bounds = v.bounds;
     if (bounds.size.width > 200 && bounds.size.height > 200) {
         BOOL changed = (self.capturedCanvasView != v);
@@ -127,7 +203,6 @@ static const NSInteger kPPProbeButtonTag = 987654;
     [self appendLog:[NSString stringWithFormat:@"Layer 类名: %@", NSStringFromClass([v.layer class])]];
     [self appendLog:[NSString stringWithFormat:@"Frame: %@", NSStringFromCGRect(v.frame)]];
 
-    // Superclass chain
     NSMutableArray *supers = [NSMutableArray array];
     Class cls = [v class];
     while (cls && cls != [NSObject class]) {
@@ -136,7 +211,6 @@ static const NSInteger kPPProbeButtonTag = 987654;
     }
     [self appendLog:[NSString stringWithFormat:@"继承链: %@", [supers componentsJoinedByString:@" -> "]]];
 
-    // Gesture recognizers on view and immediate superviews
     NSMutableArray *grNames = [NSMutableArray array];
     UIView *cur = v;
     int depth = 0;
@@ -149,14 +223,12 @@ static const NSInteger kPPProbeButtonTag = 987654;
     }
     [self appendLog:[NSString stringWithFormat:@"手势识别器(%lu): %@", (unsigned long)grNames.count, grNames.count ? [grNames componentsJoinedByString:@", "] : @"无"]];
 
-    // Check touch methods implemented directly on the view class
     Class vCls = [v class];
     BOOL hasBegan = class_getInstanceMethod(vCls, @selector(touchesBegan:withEvent:)) != class_getInstanceMethod([UIView class], @selector(touchesBegan:withEvent:));
     BOOL hasMoved = class_getInstanceMethod(vCls, @selector(touchesMoved:withEvent:)) != class_getInstanceMethod([UIView class], @selector(touchesMoved:withEvent:));
     BOOL hasEnded = class_getInstanceMethod(vCls, @selector(touchesEnded:withEvent:)) != class_getInstanceMethod([UIView class], @selector(touchesEnded:withEvent:));
     [self appendLog:[NSString stringWithFormat:@"重写 touchesBegan=%d Moved=%d Ended=%d", hasBegan, hasMoved, hasEnded]];
 
-    // List interesting method names on canvas class (touch/draw/stroke/brush/color)
     unsigned int mCount = 0;
     Method *methods = class_copyMethodList(vCls, &mCount);
     NSMutableArray *interesting = [NSMutableArray array];
@@ -176,7 +248,7 @@ static const NSInteger kPPProbeButtonTag = 987654;
 }
 
 - (void)scanWindowHierarchy {
-    UIWindow *win = [self activeKeyWindow];
+    UIWindow *win = [self palettaMainWindow];
     if (!win) {
         [self appendLog:@"未找到活跃窗口"];
         return;
@@ -193,7 +265,7 @@ static const NSInteger kPPProbeButtonTag = 987654;
             if (![clsName hasPrefix:@"UI"] && ![clsName hasPrefix:@"_UI"]) {
                 [self appendLog:[NSString stringWithFormat:@"• %@ (Layer:%@) %@", clsName, NSStringFromClass([cur.layer class]), NSStringFromCGRect(cur.frame)]];
                 found++;
-                if (!self.capturedCanvasView) {
+                if (!self.capturedCanvasView || self.capturedCanvasView.window == nil) {
                     self.capturedCanvasView = cur;
                     self.capturedWindow = win;
                 }
@@ -237,6 +309,11 @@ static const NSInteger kPPProbeButtonTag = 987654;
         SEL setFirst = NSSelectorFromString(@"_setIsFirstTouchForView:");
         if ([touch respondsToSelector:setFirst]) {
             ((void (*)(id, SEL, BOOL))objc_msgSend)(touch, setFirst, YES);
+        }
+
+        SEL setRadius = NSSelectorFromString(@"_setMajorRadius:");
+        if ([touch respondsToSelector:setRadius]) {
+            ((void (*)(id, SEL, CGFloat))objc_msgSend)(touch, setRadius, 12.0);
         }
 
         SEL setPhase = NSSelectorFromString(@"_setPhase:");
@@ -304,27 +381,28 @@ static const NSInteger kPPProbeButtonTag = 987654;
 
 - (void)startDrawTestDirectView:(BOOL)directView {
     if (self.isDrawingTest) return;
+    if (self.capturedCanvasView && self.capturedCanvasView.window == nil) {
+        self.capturedCanvasView = nil;
+    }
     if (!self.capturedCanvasView) {
         [self scanWindowHierarchy];
     }
     UIView *canvas = self.capturedCanvasView;
-    UIWindow *win = self.capturedWindow ?: [self activeKeyWindow];
+    UIWindow *win = (canvas.window && ![canvas.window isKindOfClass:[PPFloatingWindow class]]) ? canvas.window : [self palettaMainWindow];
     if (!canvas || !win) {
         [self appendLog:@"未捕获到画布视图！请先在画布上用手指画一笔再试。"];
-        [self showProbeMenu];
+        [self showLogAlert];
         return;
     }
 
-    // Build a 45-point diagonal line + circle path in window coordinates centered on canvas
     CGRect canvasInWin = [canvas convertRect:canvas.bounds toView:win];
     CGPoint center = CGPointMake(CGRectGetMidX(canvasInWin), CGRectGetMidY(canvasInWin));
     CGFloat radius = MIN(canvasInWin.size.width, canvasInWin.size.height) * 0.22;
     if (radius < 40) radius = 60;
 
     NSMutableArray<NSValue *> *pts = [NSMutableArray array];
-    // Diagonal line from top-left to bottom-right across center
-    for (int i = 0; i <= 20; i++) {
-        CGFloat t = (CGFloat)i / 20.0;
+    for (int i = 0; i <= 24; i++) {
+        CGFloat t = (CGFloat)i / 24.0;
         CGFloat x = center.x - radius + (2.0 * radius * t);
         CGFloat y = center.y - radius + (2.0 * radius * t);
         [pts addObject:[NSValue valueWithCGPoint:CGPointMake(x, y)]];
@@ -334,12 +412,12 @@ static const NSInteger kPPProbeButtonTag = 987654;
     self.strokeIndex = 0;
     self.useDirectViewDispatch = directView;
     self.isDrawingTest = YES;
+    self.capturedWindow = win;
 
     [self appendLog:[NSString stringWithFormat:@"开始测试画线(%@) 目标:%@ 中心:(%.0f,%.0f)",
                      directView ? @"方式B:直接调View" : @"方式A:Window派发",
                      NSStringFromClass([canvas class]), center.x, center.y]];
 
-    // Log selector availability once
     UITouch *probeT = [[UITouch alloc] init];
     [self appendLog:[NSString stringWithFormat:@"iOS17 UITouch 接口检查: loc=%d phase=%d ts=%d win=%d view=%d",
                      [probeT respondsToSelector:NSSelectorFromString(@"_setLocationInWindow:resetPrevious:")],
@@ -357,13 +435,18 @@ static const NSInteger kPPProbeButtonTag = 987654;
 
 - (void)stepSyntheticStroke {
     UIView *canvas = self.capturedCanvasView;
-    UIWindow *win = self.capturedWindow ?: [self activeKeyWindow];
+    UIWindow *win = self.capturedWindow ?: [self palettaMainWindow];
     if (!canvas || !win || self.strokeIndex >= (NSInteger)self.strokePoints.count) {
         [self finishSyntheticStroke];
         return;
     }
 
     CGPoint pt = [self.strokePoints[self.strokeIndex] CGPointValue];
+    if (self.touchIndicatorView) {
+        self.touchIndicatorView.hidden = NO;
+        self.touchIndicatorView.center = pt;
+    }
+
     UITouchPhase phase;
     if (self.strokeIndex == 0) {
         phase = UITouchPhaseBegan;
@@ -410,14 +493,19 @@ static const NSInteger kPPProbeButtonTag = 987654;
     self.strokeTimer = nil;
     self.activeSyntheticTouch = nil;
     self.isDrawingTest = NO;
+    if (self.touchIndicatorView) {
+        self.touchIndicatorView.hidden = YES;
+    }
     [self appendLog:@"测试画线执行完毕！请看画布上是否出现一条斜线。"];
 }
 
 #pragma mark - Probe Menu UI
 
-- (UIViewController *)topViewController {
-    UIWindow *win = [self activeKeyWindow];
-    UIViewController *vc = win.rootViewController;
+- (UIViewController *)presenterViewController {
+    UIViewController *vc = self.floatingWindow.rootViewController;
+    if (!vc) {
+        vc = [self palettaMainWindow].rootViewController;
+    }
     while (vc.presentedViewController) {
         vc = vc.presentedViewController;
     }
@@ -429,13 +517,16 @@ static const NSInteger kPPProbeButtonTag = 987654;
 }
 
 - (void)showProbeMenu {
-    UIViewController *top = [self topViewController];
+    UIViewController *top = [self presenterViewController];
     if (!top) return;
 
-    NSString *canvasDesc = self.capturedCanvasView ? NSStringFromClass([self.capturedCanvasView class]) : @"未捕获（请先手画一笔）";
+    if (self.capturedCanvasView && self.capturedCanvasView.window == nil) {
+        self.capturedCanvasView = nil;
+    }
+    NSString *canvasDesc = self.capturedCanvasView ? NSStringFromClass([self.capturedCanvasView class]) : @"未捕获（请先在画布手画一笔）";
     NSString *msg = [NSString stringWithFormat:@"当前画布：%@\n\n选择测试项：", canvasDesc];
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PalettaProbe 探针 v0.1"
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PalettaProbe 探针 v0.1.1"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
@@ -467,7 +558,7 @@ static const NSInteger kPPProbeButtonTag = 987654;
 }
 
 - (void)showLogAlert {
-    UIViewController *top = [self topViewController];
+    UIViewController *top = [self presenterViewController];
     if (!top) return;
 
     NSString *fullLog = [self.logs componentsJoinedByString:@"\n"];
