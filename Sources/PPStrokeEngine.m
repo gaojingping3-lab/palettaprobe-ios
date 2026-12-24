@@ -245,16 +245,14 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
             for (int i = 0; i < total; i++) {
                 if (gray[i] < 105) dark[i] = 1;
             }
-            for (int y = 2; y < gh - 2; y++) {
+            for (int y = 1; y < gh - 1; y++) {
                 int row = y * gw;
-                for (int x = 2; x < gw - 2; x++) {
+                for (int x = 1; x < gw - 1; x++) {
                     if (!dark[row + x]) continue;
-                    // Check 5x5 cross + 3x3 square so only truly thick dark regions survive
+                    // 3x3 erosion (>= 3px thick dark ink: captures pupils, bold eyelashes, choker)
                     if (dark[row - gw + x - 1] && dark[row - gw + x] && dark[row - gw + x + 1] &&
                         dark[row + x - 1]      &&                        dark[row + x + 1] &&
-                        dark[row + gw + x - 1] && dark[row + gw + x] && dark[row + gw + x + 1] &&
-                        dark[row - 2 * gw + x] && dark[row + 2 * gw + x] &&
-                        dark[row + x - 2]      && dark[row + x + 2]) {
+                        dark[row + gw + x - 1] && dark[row + gw + x] && dark[row + gw + x + 1]) {
                         solidFill[row + x] = 1;
                     }
                 }
@@ -486,7 +484,7 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
 
     // Fill thick solid black regions (pupils, bold upper eyelashes, dark choker) tightly
     if (isLightLineArt) {
-        int fillSpacing = MAX(2, (int)round(1.6 / scale));
+        int fillSpacing = MAX(1, (int)round(1.1 / scale));
         NSArray<NSArray<NSValue *> *> *solidStrokes = [self fillStrokesFromMask:solidFill
                                                                           width:gw height:gh
                                                                         spacing:fillSpacing
