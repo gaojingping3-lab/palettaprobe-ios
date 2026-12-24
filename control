@@ -1,8 +1,8 @@
 Package: com.axs.palettaprobe
 Name: PalettaAI
-Version: 1.0.0
+Version: 1.1.0
 Architecture: iphoneos-arm64
-Description: 绘爆 Paletta AI 逐笔手绘插件（支持相册选图、AI 文生图、漫画线稿与素描排线自动绘制）
+Description: 绘爆 Paletta AI 极致精绘插件（800px高清矢量提线、局部自适应细线、粗黑区域自动填实、相册与AI双模式）
 Maintainer: axs
 Author: axs
 Section: Tweaks

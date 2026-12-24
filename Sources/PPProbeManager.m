@@ -8,20 +8,21 @@
 
 static const NSInteger kPPProbeButtonTag = 987654;
 
-static NSString * const kPPPrefStyleKey = @"PalettaAI_DrawStyle";
-static NSString * const kPPPrefSpeedKey = @"PalettaAI_DrawSpeed";
-static NSString * const kPPPrefSizeKey  = @"PalettaAI_DrawSize";
+static NSString * const kPPPrefStyleKey = @"PalettaAI_DrawStyle_v11";
+static NSString * const kPPPrefSpeedKey = @"PalettaAI_DrawSpeed_v11";
+static NSString * const kPPPrefSizeKey  = @"PalettaAI_DrawSize_v11";
 
 typedef NS_ENUM(NSInteger, PPDrawSpeed) {
-    PPDrawSpeedSlow = 0,     // 1 pt/tick (慢速观赏)
-    PPDrawSpeedNormal = 1,   // 2 pts/tick (标准画师)
-    PPDrawSpeedFast = 2      // 4 pts/tick (极速出片)
+    PPDrawSpeedSlow = 0,      // 3 pts/tick (慢速观赏)
+    PPDrawSpeedNormal = 1,    // 6 pts/tick (标准画师)
+    PPDrawSpeedFast = 2,      // 12 pts/tick (极速出片)
+    PPDrawSpeedLightning = 3  // 24 pts/tick (闪电模式)
 };
 
 typedef NS_ENUM(NSInteger, PPDrawSize) {
-    PPDrawSizeSmall = 0,     // 小幅
-    PPDrawSizeMedium = 1,    // 标准
-    PPDrawSizeLarge = 2      // 大幅
+    PPDrawSizeSmall = 0,      // 小幅 (66%)
+    PPDrawSizeMedium = 1,     // 标准 (86%)
+    PPDrawSizeLarge = 2       // 满幅 (94%)
 };
 
 @interface PPFloatingWindow : UIWindow
@@ -54,7 +55,6 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 @property (nonatomic, weak) UIButton *floatingButton;
 @property (nonatomic, weak) UIView *touchIndicatorView;
 
-// Live HUD bar while generating/drawing
 @property (nonatomic, weak) UIView *statusBarView;
 @property (nonatomic, weak) UILabel *statusLabel;
 @property (nonatomic, weak) UIButton *pauseButton;
@@ -64,12 +64,10 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 @property (nonatomic, weak) UIWindow *capturedWindow;
 @property (nonatomic, strong) NSMutableArray<NSString *> *logs;
 
-// Preferences
 @property (nonatomic, assign) PPDrawStyle drawStyle;
 @property (nonatomic, assign) PPDrawSpeed drawSpeed;
 @property (nonatomic, assign) PPDrawSize drawSize;
 
-// Multi-stroke playback state
 @property (nonatomic, assign) BOOL isDrawing;
 @property (nonatomic, assign) BOOL isPaused;
 @property (nonatomic, strong) NSTimer *strokeTimer;
@@ -97,10 +95,10 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     if (self) {
         _logs = [NSMutableArray array];
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-        _drawStyle = [ud objectForKey:kPPPrefStyleKey] ? [ud integerForKey:kPPPrefStyleKey] : PPDrawStyleSketch;
-        _drawSpeed = [ud objectForKey:kPPPrefSpeedKey] ? [ud integerForKey:kPPPrefSpeedKey] : PPDrawSpeedNormal;
+        _drawStyle = [ud objectForKey:kPPPrefStyleKey] ? [ud integerForKey:kPPPrefStyleKey] : PPDrawStyleLineArt;
+        _drawSpeed = [ud objectForKey:kPPPrefSpeedKey] ? [ud integerForKey:kPPPrefSpeedKey] : PPDrawSpeedFast;
         _drawSize  = [ud objectForKey:kPPPrefSizeKey]  ? [ud integerForKey:kPPPrefSizeKey]  : PPDrawSizeMedium;
-        [self appendLog:@"PalettaAI v1.0.0 已注入 com.medibang.MediBangPro"];
+        [self appendLog:@"PalettaAI v1.1.0 极致精绘版 已注入 com.medibang.MediBangPro"];
     }
     return self;
 }
@@ -216,7 +214,6 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         vc.view.backgroundColor = [UIColor clearColor];
         fw.rootViewController = vc;
 
-        // Floating draggable trigger pill
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
         btn.tag = kPPProbeButtonTag;
         btn.frame = CGRectMake(16, 180, 56, 36);
@@ -235,11 +232,10 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         [btn addGestureRecognizer:pan];
         [vc.view addSubview:btn];
 
-        // Compact floating progress/control bar (hidden until active)
         CGFloat screenW = fw.bounds.size.width;
-        CGFloat barW = MIN(310, screenW - 32);
+        CGFloat barW = MIN(316, screenW - 32);
         UIView *bar = [[UIView alloc] initWithFrame:CGRectMake((screenW - barW) * 0.5, 58, barW, 40)];
-        bar.backgroundColor = [[UIColor colorWithRed:0.10 green:0.10 blue:0.14 alpha:0.92] colorWithAlphaComponent:0.92];
+        bar.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.14 alpha:0.92];
         bar.layer.cornerRadius = 20;
         bar.layer.shadowColor = [UIColor blackColor].CGColor;
         bar.layer.shadowOpacity = 0.3;
@@ -249,7 +245,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 
         UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, barW - 122, 40)];
         lbl.textColor = [UIColor whiteColor];
-        lbl.font = [UIFont monospacedDigitSystemFontOfSize:12.5 weight:UIFontWeightSemibold];
+        lbl.font = [UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightSemibold];
         lbl.text = @"准备中...";
         [bar addSubview:lbl];
 
@@ -275,10 +271,9 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 
         [vc.view addSubview:bar];
 
-        // Subtle red pen-tip indicator dot
-        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)];
+        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 8)];
         dot.backgroundColor = [[UIColor systemRedColor] colorWithAlphaComponent:0.75];
-        dot.layer.cornerRadius = 5;
+        dot.layer.cornerRadius = 4;
         dot.userInteractionEnabled = NO;
         dot.hidden = YES;
         [vc.view addSubview:dot];
@@ -358,7 +353,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 
         SEL setRadius = NSSelectorFromString(@"_setMajorRadius:");
         if ([touch respondsToSelector:setRadius]) {
-            ((void (*)(id, SEL, CGFloat))objc_msgSend)(touch, setRadius, 12.0);
+            ((void (*)(id, SEL, CGFloat))objc_msgSend)(touch, setRadius, 8.0);
         }
 
         SEL setPhase = NSSelectorFromString(@"_setPhase:");
@@ -442,11 +437,12 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 
 - (CGRect)safeDrawRectForCanvas:(UIView *)canvas inWindow:(UIWindow *)win {
     CGRect r = [canvas convertRect:canvas.bounds toView:win];
-    CGFloat ratio = (self.drawSize == PPDrawSizeSmall) ? 0.56 : ((self.drawSize == PPDrawSizeLarge) ? 0.90 : 0.76);
-    CGFloat side = MIN(r.size.width * ratio, r.size.height * (ratio * 0.62));
-    if (side < 120) side = 160;
+    CGFloat wRatio = (self.drawSize == PPDrawSizeSmall) ? 0.66 : ((self.drawSize == PPDrawSizeLarge) ? 0.94 : 0.86);
+    CGFloat maxH = r.size.height * 0.50;
+    CGFloat side = MIN(r.size.width * wRatio, maxH);
+    if (side < 140) side = 180;
     CGFloat cx = CGRectGetMidX(r);
-    CGFloat cy = CGRectGetMidY(r) - 10.0;
+    CGFloat cy = CGRectGetMidY(r) - 8.0;
     return CGRectMake(cx - side * 0.5, cy - side * 0.5, side, side);
 }
 
@@ -464,18 +460,18 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 
     CGRect drawRect = [self safeDrawRectForCanvas:canvas inWindow:win];
     PPDrawStyle style = self.drawStyle;
-    [self showStatusText:@"正在提取画师笔画..." showControls:NO];
-    [self appendLog:[NSString stringWithFormat:@"开始解析图片(%@) 风格:%ld 区域:%@", sourceLabel, (long)style, NSStringFromCGRect(drawRect)]];
+    [self showStatusText:@"高清提取每一根细线..." showControls:NO];
+    [self appendLog:[NSString stringWithFormat:@"高清解析(%@) 风格:%ld 区域:%@", sourceLabel, (long)style, NSStringFromCGRect(drawRect)]];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSArray<NSArray<NSValue *> *> *strokes = [PPStrokeEngine strokesFromImage:image drawRect:drawRect style:style];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (strokes.count == 0) {
                 [self hideStatusBar];
-                [self showSimpleAlert:@"未提取到有效线条" message:@"这张图对比度太低或几乎全白，请换一张清晰一点的图片，或切换为「精细素描」模式重试。"];
+                [self showSimpleAlert:@"未提取到有效线条" message:@"这张图对比度太低或几乎全白，请换一张清晰一点的图片，或切换为「超清精绘」模式重试。"];
                 return;
             }
-            [self appendLog:[NSString stringWithFormat:@"提取完成：共 %lu 笔，开始逐笔绘制", (unsigned long)strokes.count]];
+            [self appendLog:[NSString stringWithFormat:@"高清提取完成：共 %lu 笔，开始精绘", (unsigned long)strokes.count]];
             self.capturedCanvasView = canvas;
             self.capturedWindow = win;
             self.allStrokes = strokes;
@@ -486,7 +482,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
             self.isPaused = NO;
             self.touchIsDown = NO;
             [self.pauseButton setTitle:@"暂停" forState:UIControlStateNormal];
-            [self showStatusText:[NSString stringWithFormat:@"第 1/%lu 笔 · 0%%", (unsigned long)strokes.count] showControls:YES];
+            [self showStatusText:[NSString stringWithFormat:@"1/%lu 笔 · 0%%", (unsigned long)strokes.count] showControls:YES];
 
             [self.strokeTimer invalidate];
             self.strokeTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
@@ -513,11 +509,17 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         return;
     }
 
-    NSInteger pointsPerTick = (self.drawSpeed == PPDrawSpeedSlow) ? 1 : ((self.drawSpeed == PPDrawSpeedFast) ? 4 : 2);
+    NSInteger pointsPerTick = 6;
+    switch (self.drawSpeed) {
+        case PPDrawSpeedSlow:      pointsPerTick = 3;  break;
+        case PPDrawSpeedNormal:    pointsPerTick = 6;  break;
+        case PPDrawSpeedFast:      pointsPerTick = 12; break;
+        case PPDrawSpeedLightning: pointsPerTick = 24; break;
+    }
 
     for (NSInteger step = 0; step < pointsPerTick; step++) {
         if (self.currentStrokeIdx >= (NSInteger)self.allStrokes.count) {
-            [self finishDrawingWithMessage:@"绘制完成！"];
+            [self finishDrawingWithMessage:@"精绘完成！"];
             return;
         }
 
@@ -570,13 +572,14 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         if (self.currentPointIdx >= (NSInteger)stroke.count) {
             self.currentStrokeIdx++;
             self.currentPointIdx = 0;
-            self.penLiftCooldown = (self.drawSpeed == PPDrawSpeedFast) ? 1 : 2;
+            self.penLiftCooldown = (self.drawSpeed >= PPDrawSpeedFast) ? 0 : 1;
             NSUInteger total = self.allStrokes.count;
             NSInteger pct = total > 0 ? (NSInteger)((self.currentStrokeIdx * 100) / total) : 100;
-            self.statusLabel.text = [NSString stringWithFormat:@"第 %ld/%lu 笔 · %ld%%",
+            self.statusLabel.text = [NSString stringWithFormat:@"%ld/%lu 笔 · %ld%%",
                                      (long)MIN(self.currentStrokeIdx, (NSInteger)total),
                                      (unsigned long)total,
                                      (long)pct];
+            // Always break so next stroke begins cleanly on next tick
             break;
         }
     }
@@ -587,7 +590,6 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     self.isPaused = !self.isPaused;
     if (self.isPaused) {
         [self liftActiveTouchIfNeeded];
-        // Resume cleanly from start of next stroke if mid-stroke was lifted
         if (self.currentPointIdx > 0) {
             self.currentPointIdx = 0;
             self.currentStrokeIdx++;
@@ -756,24 +758,25 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 
 - (NSString *)styleName {
     switch (self.drawStyle) {
-        case PPDrawStyleLineArt:  return @"漫画线稿";
-        case PPDrawStyleDetailed: return @"精细素描";
-        default:                  return @"素描排线";
+        case PPDrawStyleLineArt:  return @"极致线稿(768px)";
+        case PPDrawStyleDetailed: return @"超清精绘(900px)";
+        default:                  return @"素描排线(640px)";
     }
 }
 
 - (NSString *)speedName {
     switch (self.drawSpeed) {
-        case PPDrawSpeedSlow: return @"慢速观赏";
-        case PPDrawSpeedFast: return @"极速出片";
-        default:              return @"标准画师";
+        case PPDrawSpeedSlow:      return @"慢速观赏";
+        case PPDrawSpeedNormal:    return @"标准画师";
+        case PPDrawSpeedLightning: return @"闪电模式";
+        default:                   return @"极速出片";
     }
 }
 
 - (NSString *)sizeName {
     switch (self.drawSize) {
         case PPDrawSizeSmall: return @"小幅";
-        case PPDrawSizeLarge: return @"大幅";
+        case PPDrawSizeLarge: return @"满幅";
         default:              return @"标准";
     }
 }
@@ -787,11 +790,11 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     if (!top) return;
 
     BOOL hasCanvas = ([self findActiveCanvasView] != nil);
-    NSString *statusLine = hasCanvas ? @"画布已就绪 (CALCanvasView)" : @"未检测到画布（请先进入画布页）";
+    NSString *statusLine = hasCanvas ? @"画布已就绪 (建议画笔粗细 2~3px)" : @"未检测到画布（请先进入画布页）";
     NSString *msg = [NSString stringWithFormat:@"%@\n画风：%@ ｜ 速度：%@ ｜ 尺寸：%@",
                      statusLine, [self styleName], [self speedName], [self sizeName]];
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PalettaAI v1.0"
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PalettaAI v1.1 极致精绘"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
@@ -810,7 +813,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"切换速度（当前：%@）", [self speedName]] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        self.drawSpeed = (self.drawSpeed + 1) % 3;
+        self.drawSpeed = (self.drawSpeed + 1) % 4;
         [[NSUserDefaults standardUserDefaults] setInteger:self.drawSpeed forKey:kPPPrefSpeedKey];
         [self showMainMenu];
     }]];
