@@ -218,7 +218,7 @@ static inline void pp_paintDiskOnBuffer(uint8_t *buf, int w, int h, int cx, int 
     CGSize srcSize = image.size;
     if (srcSize.width < 1 || srcSize.height < 1) return @[];
 
-    int maxGrid = ultra ? 280 : 220;
+    int maxGrid = ultra ? 220 : 180;
     CGFloat aspect = srcSize.width / srcSize.height;
     int gw = maxGrid;
     int gh = maxGrid;
@@ -246,7 +246,7 @@ static inline void pp_paintDiskOnBuffer(uint8_t *buf, int w, int h, int cx, int 
     memset(canvasBuf, 255, (size_t)(total * 3));
 
     // Step 1: Fast K-Means++ color palette extraction
-    int K = ultra ? 44 : 28;
+    int K = ultra ? 32 : 20;
     PPColorCluster *clusters = (PPColorCluster *)calloc((size_t)K, sizeof(PPColorCluster));
     if (!clusters) {
         free(rgba); free(canvasBuf); free(labelBuf);
@@ -360,13 +360,15 @@ static inline void pp_paintDiskOnBuffer(uint8_t *buf, int w, int h, int cx, int 
 
     NSMutableArray<PPStroke *> *allStrokes = [NSMutableArray array];
 
-    // Helper block to emit color-grouped scanline passes at a given brush size & error threshold
-    void (^emitColorPass)(int rowStep, CGFloat brushPx, int minRun, int errorThreshSq, BOOL skipWhite) =
-    ^(int rowStep, CGFloat brushPx, int minRun, int errorThreshSq, BOOL skipWhite) {
-        int paintRad = MAX(1, (int)round((brushPx * 0.45) / scale));
-        for (int oi = 0; oi < K; oi++) {
+    // Helper block to emit color-grouped scanline passes with calibrated screen-to-canvas brush scale (~3x)
+    // and strict per-pass stroke budgets so Pass 2, Pass 3, and Outlines ALWAYS run!
+    void (^emitColorPass)(int rowStep, CGFloat brushPx, CGFloat screenDiameterPt, int minRun, int errorThreshSq, BOOL skipWhite, NSUInteger maxPassStrokes) =
+    ^(int rowStep, CGFloat brushPx, CGFloat screenDiameterPt, int minRun, int errorThreshSq, BOOL skipWhite, NSUInteger maxPassStrokes) {
+        int paintRad = MAX(1, (int)round((screenDiameterPt * 0.45) / scale));
+        NSUInteger added = 0;
+        for (int oi = 0; oi < K && added < maxPassStrokes; oi++) {
             int k = order[oi];
-            if (clusters[k].count < 4) continue;
+            if (clusters[k].count < 6) continue;
             uint8_t cr = (uint8_t)roundf(clusters[k].r);
             uint8_t cg = (uint8_t)roundf(clusters[k].g);
             uint8_t cb = (uint8_t)roundf(clusters[k].b);
@@ -375,7 +377,7 @@ static inline void pp_paintDiskOnBuffer(uint8_t *buf, int w, int h, int cx, int 
             UIColor *uColor = [UIColor colorWithRed:cr / 255.0 green:cg / 255.0 blue:cb / 255.0 alpha:1.0];
             BOOL flip = NO;
 
-            for (int y = rowStep / 2; y < gh; y += rowStep) {
+            for (int y = rowStep / 2; y < gh && added < maxPassStrokes; y += rowStep) {
                 int row = y * gw;
                 int runStart = -1;
                 for (int x = 0; x <= gw; x++) {
@@ -396,23 +398,23 @@ static inline void pp_paintDiskOnBuffer(uint8_t *buf, int w, int h, int cx, int 
                         int runLen = x - runStart;
                         if (runLen >= minRun) {
                             int xEnd = x - 1;
-                            // Update software preview buffer
                             for (int px = runStart; px <= xEnd; px += MAX(1, paintRad)) {
                                 pp_paintDiskOnBuffer(canvasBuf, gw, gh, px, y, paintRad, cr, cg, cb);
                             }
                             pp_paintDiskOnBuffer(canvasBuf, gw, gh, xEnd, y, paintRad, cr, cg, cb);
 
-                            CGPoint p1 = CGPointMake(offsetX + runStart * scale, offsetY + y * scale);
-                            CGPoint p2 = CGPointMake(offsetX + xEnd * scale, offsetY + y * scale);
-                            if (runLen == 1) {
-                                p2 = CGPointMake(p1.x + 1.0, p1.y + 0.5);
-                            }
+                            // Slight overdraw on ends to compensate for tapered pen tips
+                            CGFloat pad = screenDiameterPt * 0.25;
+                            CGPoint p1 = CGPointMake(offsetX + runStart * scale - pad, offsetY + y * scale);
+                            CGPoint p2 = CGPointMake(offsetX + xEnd * scale + pad, offsetY + y * scale);
                             NSArray *raw = flip ? @[[NSValue valueWithCGPoint:p2], [NSValue valueWithCGPoint:p1]]
                                                 : @[[NSValue valueWithCGPoint:p1], [NSValue valueWithCGPoint:p2]];
-                            CGFloat ptStep = MAX(2.0, brushPx * 0.40);
+                            CGFloat ptStep = MAX(2.5, screenDiameterPt * 0.45);
                             NSArray<NSValue *> *pts = [self resampleStroke:raw step:ptStep];
                             [allStrokes addObject:[self makeStrokeWithPoints:pts color:uColor sizePx:brushPx opacity:1.0]];
+                            added++;
                             flip = !flip;
+                            if (added >= maxPassStrokes) break;
                         }
                         runStart = -1;
                     }
@@ -421,17 +423,17 @@ static inline void pp_paintDiskOnBuffer(uint8_t *buf, int w, int h, int cx, int 
         }
     };
 
-    // Pass 1: Coarse base fill (18px brush, zero white gaps)
-    int step1 = MAX(3, (int)round(9.0 / scale));
-    emitColorPass(step1, 18.0, 2, 0, YES);
+    // Pass 1: Solid coarse base fill (42 canvas px ≈ 14pt on screen, 6.5pt row step -> ZERO white stripes!)
+    int step1 = MAX(2, (int)round(6.5 / scale));
+    emitColorPass(step1, 42.0, 13.0, 4, 0, YES, ultra ? 900 : 650);
 
-    // Pass 2: Medium detail refinement (7.5px brush, error-driven)
-    int step2 = MAX(2, (int)round(4.0 / scale));
-    emitColorPass(step2, 7.5, 1, 24 * 24, NO);
+    // Pass 2: Medium detail fill (18 canvas px ≈ 6pt on screen, 3.2pt row step, error-driven)
+    int step2 = MAX(1, (int)round(3.2 / scale));
+    emitColorPass(step2, 18.0, 5.8, 2, 24 * 24, NO, ultra ? 1200 : 850);
 
-    // Pass 3a: Fine detail & eye/lip highlights (3.4px brush, error-driven)
-    int step3 = MAX(1, (int)round(2.1 / scale));
-    emitColorPass(step3, 3.4, 1, (ultra ? 26 * 26 : 34 * 34), NO);
+    // Pass 3a: Fine detail & eyes/lips (8.5 canvas px ≈ 2.8pt on screen, 2.0pt row step)
+    int step3 = MAX(1, (int)round(2.0 / scale));
+    emitColorPass(step3, 8.5, 2.8, 2, (ultra ? 28 * 28 : 34 * 34), NO, ultra ? 1200 : 850);
 
     free(order);
     free(clusters);
@@ -439,14 +441,9 @@ static inline void pp_paintDiskOnBuffer(uint8_t *buf, int w, int h, int cx, int 
     free(canvasBuf);
     free(rgba);
 
-    // Pass 3b: Crisp dark outline overlay on top so eyes, lashes, and contours pop 1:1!
+    // Pass 3b: Crisp dark outline overlay on top (4.0 canvas px ≈ 1.4pt crisp manga ink!)
     NSArray<PPStroke *> *outlines = [self crispOutlineOverlayFromImage:image drawRect:drawRect];
     [allStrokes addObjectsFromArray:outlines];
-
-    NSUInteger cap = ultra ? 6000 : 4200;
-    if (allStrokes.count > cap) {
-        return [allStrokes subarrayWithRange:NSMakeRange(0, cap)];
-    }
     return allStrokes;
 }
 
@@ -507,7 +504,7 @@ static inline void pp_paintDiskOnBuffer(uint8_t *buf, int w, int h, int cx, int 
     NSMutableArray<PPStroke *> *res = [NSMutableArray array];
     NSUInteger limit = MIN(paths.count, (NSUInteger)650);
     for (NSUInteger i = 0; i < limit; i++) {
-        [res addObject:[self makeStrokeWithPoints:paths[i] color:inkColor sizePx:2.0 opacity:0.90]];
+        [res addObject:[self makeStrokeWithPoints:paths[i] color:inkColor sizePx:3.8 opacity:0.95]];
     }
     return res;
 }

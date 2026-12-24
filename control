@@ -1,8 +1,8 @@
 Package: com.axs.palettaprobe
 Name: PalettaAI
-Version: 2.0.0
+Version: 2.0.1
 Architecture: iphoneos-arm64
-Description: 绘爆 Paletta AI v2.0 全自动彩色 1:1 还原插件（自动换色、自动调笔刷粗细与透明度、由粗到细三层彩绘 + 高清线稿）
+Description: 绘爆 Paletta AI v2.0.1（修复自动换色参数编码、消除横纹白缝、修正笔数分配让三层彩绘与线稿完整生效）
 Maintainer: axs
 Author: axs
 Section: Tweaks

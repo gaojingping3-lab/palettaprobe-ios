@@ -108,7 +108,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         _drawSize  = [ud objectForKey:kPPPrefSizeKey]  ? [ud integerForKey:kPPPrefSizeKey]  : PPDrawSizeMedium;
         _lastAppliedSizePx = -1.0;
         _lastAppliedOpacity = -1.0;
-        [self appendLog:@"PalettaAI v2.0.0 全自动彩色 1:1 还原版 已注入"];
+        [self appendLog:@"PalettaAI v2.0.1 全自动彩色 1:1 还原版 已注入"];
     }
     return self;
 }
@@ -224,7 +224,25 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
             id mgr = ((id (*)(id, SEL))objc_msgSend)(mangaCls, sharedSel);
             SEL setColorSel = NSSelectorFromString(@"setColor:");
             if (mgr && [mgr respondsToSelector:setColorSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(mgr, setColorSel, color);
+                Method m = class_getInstanceMethod([mgr class], setColorSel);
+                char argType[32] = {0};
+                if (m) method_getArgumentType(m, 2, argType, sizeof(argType));
+                static BOOL loggedType = NO;
+                if (!loggedType) {
+                    loggedType = YES;
+                    [self appendLog:[NSString stringWithFormat:@"CALMangaManager setColor: 参数类型编码 = %s", argType]];
+                }
+                if (argType[0] == '@') {
+                    ((void (*)(id, SEL, id))objc_msgSend)(mgr, setColorSel, color);
+                } else {
+                    CGFloat r = 0, g = 0, b = 0, a = 1;
+                    [color getRed:&r green:&g blue:&b alpha:&a];
+                    uint32_t ri = (uint32_t)lround(MAX(0.0, MIN(1.0, r)) * 255.0);
+                    uint32_t gi = (uint32_t)lround(MAX(0.0, MIN(1.0, g)) * 255.0);
+                    uint32_t bi = (uint32_t)lround(MAX(0.0, MIN(1.0, b)) * 255.0);
+                    uint32_t packed = (ri << 16) | (gi << 8) | bi;
+                    ((void (*)(id, SEL, uint32_t))objc_msgSend)(mgr, setColorSel, packed);
+                }
                 self.lastAppliedColor = color;
             }
         }
@@ -856,7 +874,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     NSString *msg = [NSString stringWithFormat:@"%@\n模式：%@ ｜ 速度：%@ ｜ 尺寸：%@",
                      statusLine, [self styleName], [self speedName], [self sizeName]];
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PalettaAI v2.0 全自动彩绘"
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PalettaAI v2.0.1 全自动彩绘"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
