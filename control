@@ -1,0 +1,9 @@
+Package: com.axs.palettaprobe
+Name: PalettaProbe
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: 绘爆 Paletta 画布视图类名探测与模拟触摸画线测试探针
+Maintainer: axs
+Author: axs
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000)
