@@ -5,24 +5,25 @@
 #import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
 #import <PhotosUI/PhotosUI.h>
+#import <math.h>
 
 static const NSInteger kPPProbeButtonTag = 987654;
 
-static NSString * const kPPPrefStyleKey = @"PalettaAI_DrawStyle_v11";
-static NSString * const kPPPrefSpeedKey = @"PalettaAI_DrawSpeed_v11";
-static NSString * const kPPPrefSizeKey  = @"PalettaAI_DrawSize_v11";
+static NSString * const kPPPrefStyleKey = @"PalettaAI_DrawStyle_v20";
+static NSString * const kPPPrefSpeedKey = @"PalettaAI_DrawSpeed_v20";
+static NSString * const kPPPrefSizeKey  = @"PalettaAI_DrawSize_v20";
 
 typedef NS_ENUM(NSInteger, PPDrawSpeed) {
-    PPDrawSpeedSlow = 0,      // 3 pts/tick (慢速观赏)
-    PPDrawSpeedNormal = 1,    // 6 pts/tick (标准画师)
-    PPDrawSpeedFast = 2,      // 12 pts/tick (极速出片)
-    PPDrawSpeedLightning = 3  // 24 pts/tick (闪电模式)
+    PPDrawSpeedSlow = 0,      // 3 pts/tick
+    PPDrawSpeedNormal = 1,    // 6 pts/tick
+    PPDrawSpeedFast = 2,      // 14 pts/tick
+    PPDrawSpeedLightning = 3  // 28 pts/tick
 };
 
 typedef NS_ENUM(NSInteger, PPDrawSize) {
-    PPDrawSizeSmall = 0,      // 小幅 (66%)
-    PPDrawSizeMedium = 1,     // 标准 (86%)
-    PPDrawSizeLarge = 2       // 满幅 (94%)
+    PPDrawSizeSmall = 0,      // 66%
+    PPDrawSizeMedium = 1,     // 86%
+    PPDrawSizeLarge = 2       // 94%
 };
 
 @interface PPFloatingWindow : UIWindow
@@ -62,6 +63,8 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 
 @property (nonatomic, weak) UIView *capturedCanvasView;
 @property (nonatomic, weak) UIWindow *capturedWindow;
+@property (nonatomic, weak) UISlider *cachedSizeSlider;
+@property (nonatomic, weak) UISlider *cachedOpacitySlider;
 @property (nonatomic, strong) NSMutableArray<NSString *> *logs;
 
 @property (nonatomic, assign) PPDrawStyle drawStyle;
@@ -71,12 +74,17 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 @property (nonatomic, assign) BOOL isDrawing;
 @property (nonatomic, assign) BOOL isPaused;
 @property (nonatomic, strong) NSTimer *strokeTimer;
-@property (nonatomic, strong) NSArray<NSArray<NSValue *> *> *allStrokes;
+@property (nonatomic, strong) NSArray<PPStroke *> *allStrokes;
 @property (nonatomic, assign) NSInteger currentStrokeIdx;
 @property (nonatomic, assign) NSInteger currentPointIdx;
 @property (nonatomic, assign) NSInteger penLiftCooldown;
 @property (nonatomic, strong) UITouch *activeSyntheticTouch;
 @property (nonatomic, assign) BOOL touchIsDown;
+
+// Cached applied brush parameters to avoid redundant slider/color updates
+@property (nonatomic, strong) UIColor *lastAppliedColor;
+@property (nonatomic, assign) CGFloat lastAppliedSizePx;
+@property (nonatomic, assign) CGFloat lastAppliedOpacity;
 @end
 
 @implementation PPProbeManager
@@ -95,10 +103,12 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     if (self) {
         _logs = [NSMutableArray array];
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-        _drawStyle = [ud objectForKey:kPPPrefStyleKey] ? [ud integerForKey:kPPPrefStyleKey] : PPDrawStyleLineArt;
+        _drawStyle = [ud objectForKey:kPPPrefStyleKey] ? [ud integerForKey:kPPPrefStyleKey] : PPDrawStyleColor1to1;
         _drawSpeed = [ud objectForKey:kPPPrefSpeedKey] ? [ud integerForKey:kPPPrefSpeedKey] : PPDrawSpeedFast;
         _drawSize  = [ud objectForKey:kPPPrefSizeKey]  ? [ud integerForKey:kPPPrefSizeKey]  : PPDrawSizeMedium;
-        [self appendLog:@"PalettaAI v1.1.2 精准补扫+滑块测试版 已注入 com.medibang.MediBangPro"];
+        _lastAppliedSizePx = -1.0;
+        _lastAppliedOpacity = -1.0;
+        [self appendLog:@"PalettaAI v2.0.0 全自动彩色 1:1 还原版 已注入"];
     }
     return self;
 }
@@ -112,7 +122,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     NSLog(@"[PalettaAI] %@", line);
 }
 
-#pragma mark - Window & Canvas Discovery
+#pragma mark - Window, Canvas & Native Controls Discovery
 
 - (UIWindowScene *)activeWindowScene {
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
@@ -135,19 +145,27 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 
     for (UIWindow *w in windows) {
         if ([w isKindOfClass:[PPFloatingWindow class]]) continue;
-        if (w.isKeyWindow && !w.hidden && w.windowLevel == UIWindowLevelNormal) {
-            return w;
-        }
+        if (w.isKeyWindow && !w.hidden && w.windowLevel == UIWindowLevelNormal) return w;
     }
     for (UIWindow *w in windows) {
         if ([w isKindOfClass:[PPFloatingWindow class]]) continue;
-        if (!w.hidden && w.windowLevel == UIWindowLevelNormal) {
-            return w;
-        }
+        if (!w.hidden && w.windowLevel == UIWindowLevelNormal) return w;
     }
     for (UIWindow *w in windows) {
         if ([w isKindOfClass:[PPFloatingWindow class]]) continue;
         if (!w.hidden) return w;
+    }
+    return nil;
+}
+
+- (UIView *)findViewOfClassNameContaining:(NSString *)substr inView:(UIView *)root {
+    if (!root) return nil;
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:root];
+    while (q.count > 0) {
+        UIView *cur = q.firstObject;
+        [q removeObjectAtIndex:0];
+        if ([NSStringFromClass([cur class]) containsString:substr]) return cur;
+        for (UIView *sub in cur.subviews) [q addObject:sub];
     }
     return nil;
 }
@@ -159,10 +177,8 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
             return self.capturedCanvasView;
         }
     }
-
     UIWindow *win = [self palettaMainWindow];
     if (!win) return nil;
-
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:win];
     while (queue.count > 0) {
         UIView *cur = queue.firstObject;
@@ -173,11 +189,95 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
             self.capturedWindow = win;
             return cur;
         }
-        for (UIView *sub in cur.subviews) {
-            [queue addObject:sub];
-        }
+        for (UIView *sub in cur.subviews) [queue addObject:sub];
     }
     return nil;
+}
+
+- (void)cacheNativeSliders {
+    UIWindow *win = [self palettaMainWindow];
+    if (!win) return;
+    SEL sliderSel = NSSelectorFromString(@"slider");
+
+    UIView *sizeBox = [self findViewOfClassNameContaining:@"CALProCanvasBrushSizeSlider" inView:win];
+    if (sizeBox && [sizeBox respondsToSelector:sliderSel]) {
+        id s = ((id (*)(id, SEL))objc_msgSend)(sizeBox, sliderSel);
+        if ([s isKindOfClass:[UISlider class]]) self.cachedSizeSlider = (UISlider *)s;
+    }
+    UIView *opacBox = [self findViewOfClassNameContaining:@"CALProCanvasBrushOpacitySlider" inView:win];
+    if (opacBox && [opacBox respondsToSelector:sliderSel]) {
+        id s = ((id (*)(id, SEL))objc_msgSend)(opacBox, sliderSel);
+        if ([s isKindOfClass:[UISlider class]]) self.cachedOpacitySlider = (UISlider *)s;
+    }
+}
+
+#pragma mark - Automatic Color, Size & Opacity Control
+
+- (void)applyBrushColor:(UIColor *)color {
+    if (!color) return;
+    if (self.lastAppliedColor && [self.lastAppliedColor isEqual:color]) return;
+
+    @try {
+        Class mangaCls = NSClassFromString(@"CALMangaManager");
+        SEL sharedSel = NSSelectorFromString(@"sharedInstance");
+        if (mangaCls && [mangaCls respondsToSelector:sharedSel]) {
+            id mgr = ((id (*)(id, SEL))objc_msgSend)(mangaCls, sharedSel);
+            SEL setColorSel = NSSelectorFromString(@"setColor:");
+            if (mgr && [mgr respondsToSelector:setColorSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(mgr, setColorSel, color);
+                self.lastAppliedColor = color;
+            }
+        }
+    } @catch (NSException *ex) {
+        [self appendLog:[NSString stringWithFormat:@"自动换色异常: %@", ex.reason]];
+    }
+}
+
+- (void)applyBrushSizePx:(CGFloat)sizePx {
+    if (fabs(sizePx - self.lastAppliedSizePx) < 0.25) return;
+    if (!self.cachedSizeSlider || self.cachedSizeSlider.window == nil) {
+        [self cacheNativeSliders];
+    }
+    UISlider *s = self.cachedSizeSlider;
+    if (!s) return;
+
+    // Calibrated inverse curve for MediBang Paletta brush size slider (0.0=1px, 0.30=18.1px, 1.0=1000px)
+    CGFloat clamped = MAX(1.0, MIN(1000.0, sizePx));
+    float normalized = powf((float)((clamped - 1.0) / 999.0), 0.2994f);
+    float val = s.minimumValue + (s.maximumValue - s.minimumValue) * MAX(0.0f, MIN(1.0f, normalized));
+    [s setValue:val animated:NO];
+    [s sendActionsForControlEvents:UIControlEventValueChanged];
+    self.lastAppliedSizePx = sizePx;
+}
+
+- (void)applyBrushOpacity:(CGFloat)opacity {
+    if (fabs(opacity - self.lastAppliedOpacity) < 0.03) return;
+    if (!self.cachedOpacitySlider || self.cachedOpacitySlider.window == nil) {
+        [self cacheNativeSliders];
+    }
+    UISlider *s = self.cachedOpacitySlider;
+    if (!s) return;
+
+    float val = s.minimumValue + (s.maximumValue - s.minimumValue) * (float)MAX(0.05, MIN(1.0, opacity));
+    [s setValue:val animated:NO];
+    [s sendActionsForControlEvents:UIControlEventValueChanged];
+    self.lastAppliedOpacity = opacity;
+}
+
+- (void)testAutoColorSwitch {
+    if (![self findActiveCanvasView]) {
+        [self showSimpleAlert:@"请先进入画布" message:@"请先打开画布页再测试自动换色。"];
+        return;
+    }
+    self.lastAppliedColor = nil;
+    [self applyBrushColor:[UIColor colorWithRed:0.95 green:0.15 blue:0.20 alpha:1.0]];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self applyBrushColor:[UIColor colorWithRed:0.12 green:0.55 blue:0.98 alpha:1.0]];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self applyBrushColor:[UIColor colorWithRed:0.15 green:0.80 blue:0.35 alpha:1.0]];
+    });
+    [self showSimpleAlert:@"已触发自动换色测试" message:@"请观察底部色块是否依次自动变成 红 → 蓝 → 绿！"];
 }
 
 - (void)handleObservedTouch:(UITouch *)touch inWindow:(UIWindow *)window {
@@ -271,9 +371,11 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 
         [vc.view addSubview:bar];
 
-        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 8)];
-        dot.backgroundColor = [[UIColor systemRedColor] colorWithAlphaComponent:0.75];
-        dot.layer.cornerRadius = 4;
+        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)];
+        dot.backgroundColor = [UIColor systemRedColor];
+        dot.layer.cornerRadius = 5;
+        dot.layer.borderColor = [UIColor whiteColor].CGColor;
+        dot.layer.borderWidth = 1.5;
         dot.userInteractionEnabled = NO;
         dot.hidden = YES;
         [vc.view addSubview:dot];
@@ -320,7 +422,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     });
 }
 
-#pragma mark - Synthetic Touch Dispatch (Verified Method B on CALCanvasView)
+#pragma mark - Synthetic Touch Dispatch
 
 - (UITouch *)createSyntheticTouchAtWindowPoint:(CGPoint)pt inView:(UIView *)view window:(UIWindow *)window phase:(UITouchPhase)phase {
     UITouch *touch = [[UITouch alloc] init];
@@ -328,48 +430,30 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 
     @try {
         SEL setWin = NSSelectorFromString(@"_setWindow:");
-        if ([touch respondsToSelector:setWin]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(touch, setWin, window);
-        } else {
-            [touch setValue:window forKey:@"window"];
-        }
+        if ([touch respondsToSelector:setWin]) ((void (*)(id, SEL, id))objc_msgSend)(touch, setWin, window);
+        else [touch setValue:window forKey:@"window"];
 
         SEL setView = NSSelectorFromString(@"_setView:");
-        if ([touch respondsToSelector:setView]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(touch, setView, view);
-        } else {
-            [touch setValue:view forKey:@"view"];
-        }
+        if ([touch respondsToSelector:setView]) ((void (*)(id, SEL, id))objc_msgSend)(touch, setView, view);
+        else [touch setValue:view forKey:@"view"];
 
         SEL setTap = NSSelectorFromString(@"_setTapCount:");
-        if ([touch respondsToSelector:setTap]) {
-            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(touch, setTap, 1);
-        }
+        if ([touch respondsToSelector:setTap]) ((void (*)(id, SEL, NSUInteger))objc_msgSend)(touch, setTap, 1);
 
         SEL setFirst = NSSelectorFromString(@"_setIsFirstTouchForView:");
-        if ([touch respondsToSelector:setFirst]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(touch, setFirst, YES);
-        }
+        if ([touch respondsToSelector:setFirst]) ((void (*)(id, SEL, BOOL))objc_msgSend)(touch, setFirst, YES);
 
         SEL setRadius = NSSelectorFromString(@"_setMajorRadius:");
-        if ([touch respondsToSelector:setRadius]) {
-            ((void (*)(id, SEL, CGFloat))objc_msgSend)(touch, setRadius, 8.0);
-        }
+        if ([touch respondsToSelector:setRadius]) ((void (*)(id, SEL, CGFloat))objc_msgSend)(touch, setRadius, 8.0);
 
         SEL setPhase = NSSelectorFromString(@"_setPhase:");
-        if ([touch respondsToSelector:setPhase]) {
-            ((void (*)(id, SEL, UITouchPhase))objc_msgSend)(touch, setPhase, phase);
-        }
+        if ([touch respondsToSelector:setPhase]) ((void (*)(id, SEL, UITouchPhase))objc_msgSend)(touch, setPhase, phase);
 
         SEL setTs = NSSelectorFromString(@"_setTimestamp:");
-        if ([touch respondsToSelector:setTs]) {
-            ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(touch, setTs, now);
-        }
+        if ([touch respondsToSelector:setTs]) ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(touch, setTs, now);
 
         SEL setLoc = NSSelectorFromString(@"_setLocationInWindow:resetPrevious:");
-        if ([touch respondsToSelector:setLoc]) {
-            ((void (*)(id, SEL, CGPoint, BOOL))objc_msgSend)(touch, setLoc, pt, (phase == UITouchPhaseBegan));
-        }
+        if ([touch respondsToSelector:setLoc]) ((void (*)(id, SEL, CGPoint, BOOL))objc_msgSend)(touch, setLoc, pt, (phase == UITouchPhaseBegan));
     } @catch (NSException *ex) {
         [self appendLog:[NSString stringWithFormat:@"构造 UITouch 异常: %@", ex.reason]];
     }
@@ -380,20 +464,12 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     NSTimeInterval now = CACurrentMediaTime();
     @try {
         SEL setPhase = NSSelectorFromString(@"_setPhase:");
-        if ([touch respondsToSelector:setPhase]) {
-            ((void (*)(id, SEL, UITouchPhase))objc_msgSend)(touch, setPhase, phase);
-        }
+        if ([touch respondsToSelector:setPhase]) ((void (*)(id, SEL, UITouchPhase))objc_msgSend)(touch, setPhase, phase);
         SEL setTs = NSSelectorFromString(@"_setTimestamp:");
-        if ([touch respondsToSelector:setTs]) {
-            ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(touch, setTs, now);
-        }
+        if ([touch respondsToSelector:setTs]) ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(touch, setTs, now);
         SEL setLoc = NSSelectorFromString(@"_setLocationInWindow:resetPrevious:");
-        if ([touch respondsToSelector:setLoc]) {
-            ((void (*)(id, SEL, CGPoint, BOOL))objc_msgSend)(touch, setLoc, pt, NO);
-        }
-    } @catch (NSException *ex) {
-        [self appendLog:[NSString stringWithFormat:@"更新 UITouch 异常: %@", ex.reason]];
-    }
+        if ([touch respondsToSelector:setLoc]) ((void (*)(id, SEL, CGPoint, BOOL))objc_msgSend)(touch, setLoc, pt, NO);
+    } @catch (NSException *ex) {}
 }
 
 - (UIEvent *)touchesEventWithTouch:(UITouch *)touch {
@@ -405,17 +481,11 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         }
         if (event) {
             SEL clearSel = NSSelectorFromString(@"_clearTouches");
-            if ([event respondsToSelector:clearSel]) {
-                ((void (*)(id, SEL))objc_msgSend)(event, clearSel);
-            }
+            if ([event respondsToSelector:clearSel]) ((void (*)(id, SEL))objc_msgSend)(event, clearSel);
             SEL addSel = NSSelectorFromString(@"_addTouch:forDelayedDelivery:");
-            if ([event respondsToSelector:addSel]) {
-                ((void (*)(id, SEL, id, BOOL))objc_msgSend)(event, addSel, touch, NO);
-            }
+            if ([event respondsToSelector:addSel]) ((void (*)(id, SEL, id, BOOL))objc_msgSend)(event, addSel, touch, NO);
         }
-    } @catch (NSException *ex) {
-        [self appendLog:[NSString stringWithFormat:@"构造 UIEvent 异常: %@", ex.reason]];
-    }
+    } @catch (NSException *ex) {}
     return event;
 }
 
@@ -425,9 +495,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     if (canvas && canvas.window) {
         UIEvent *ev = [self touchesEventWithTouch:self.activeSyntheticTouch];
         NSSet *set = [NSSet setWithObject:self.activeSyntheticTouch];
-        @try {
-            [canvas touchesEnded:set withEvent:ev];
-        } @catch (NSException *ex) {}
+        @try { [canvas touchesEnded:set withEvent:ev]; } @catch (NSException *ex) {}
     }
     self.touchIsDown = NO;
     self.activeSyntheticTouch = nil;
@@ -454,30 +522,33 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         return;
     }
 
-    if (self.isDrawing) {
-        [self stopDrawingTapped];
-    }
+    if (self.isDrawing) [self stopDrawingTapped];
+    [self cacheNativeSliders];
 
     CGRect drawRect = [self safeDrawRectForCanvas:canvas inWindow:win];
     PPDrawStyle style = self.drawStyle;
-    [self showStatusText:@"高清提取每一根细线..." showControls:NO];
-    [self appendLog:[NSString stringWithFormat:@"高清解析(%@) 风格:%ld 区域:%@", sourceLabel, (long)style, NSStringFromCGRect(drawRect)]];
+    BOOL isColor = (style == PPDrawStyleColor1to1 || style == PPDrawStyleColorUltra);
+    [self showStatusText:(isColor ? @"正在分色与规划粗细笔..." : @"高清提取每一根细线...") showControls:NO];
+    [self appendLog:[NSString stringWithFormat:@"开始解析(%@) 模式:%ld 区域:%@", sourceLabel, (long)style, NSStringFromCGRect(drawRect)]];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSArray<NSArray<NSValue *> *> *strokes = [PPStrokeEngine strokesFromImage:image drawRect:drawRect style:style];
+        NSArray<PPStroke *> *strokes = [PPStrokeEngine strokesFromImage:image drawRect:drawRect style:style];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (strokes.count == 0) {
                 [self hideStatusBar];
-                [self showSimpleAlert:@"未提取到有效线条" message:@"这张图对比度太低或几乎全白，请换一张清晰一点的图片，或切换为「超清精绘」模式重试。"];
+                [self showSimpleAlert:@"未提取到有效内容" message:@"请换一张清晰一点的图片重试。"];
                 return;
             }
-            [self appendLog:[NSString stringWithFormat:@"高清提取完成：共 %lu 笔，开始精绘", (unsigned long)strokes.count]];
+            [self appendLog:[NSString stringWithFormat:@"规划完成：共 %lu 笔，开始自动调色/调粗细绘制", (unsigned long)strokes.count]];
             self.capturedCanvasView = canvas;
             self.capturedWindow = win;
             self.allStrokes = strokes;
             self.currentStrokeIdx = 0;
             self.currentPointIdx = 0;
             self.penLiftCooldown = 0;
+            self.lastAppliedColor = nil;
+            self.lastAppliedSizePx = -1.0;
+            self.lastAppliedOpacity = -1.0;
             self.isDrawing = YES;
             self.isPaused = NO;
             self.touchIsDown = NO;
@@ -509,28 +580,39 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         return;
     }
 
-    NSInteger pointsPerTick = 6;
+    NSInteger pointsPerTick = 14;
     switch (self.drawSpeed) {
         case PPDrawSpeedSlow:      pointsPerTick = 3;  break;
         case PPDrawSpeedNormal:    pointsPerTick = 6;  break;
-        case PPDrawSpeedFast:      pointsPerTick = 12; break;
-        case PPDrawSpeedLightning: pointsPerTick = 24; break;
+        case PPDrawSpeedFast:      pointsPerTick = 14; break;
+        case PPDrawSpeedLightning: pointsPerTick = 28; break;
     }
 
     for (NSInteger step = 0; step < pointsPerTick; step++) {
         if (self.currentStrokeIdx >= (NSInteger)self.allStrokes.count) {
-            [self finishDrawingWithMessage:@"精绘完成！"];
+            [self finishDrawingWithMessage:@"1:1 精绘完成！"];
             return;
         }
 
-        NSArray<NSValue *> *stroke = self.allStrokes[self.currentStrokeIdx];
-        if (stroke.count < 2) {
+        PPStroke *strokeObj = self.allStrokes[self.currentStrokeIdx];
+        NSArray<NSValue *> *pts = strokeObj.points;
+        if (pts.count < 2) {
             self.currentStrokeIdx++;
             self.currentPointIdx = 0;
             continue;
         }
 
-        CGPoint pt = [stroke[self.currentPointIdx] CGPointValue];
+        // Apply color, brush size, and opacity right before touching down for a new stroke
+        if (self.currentPointIdx == 0) {
+            [self applyBrushColor:strokeObj.color];
+            [self applyBrushSizePx:strokeObj.brushSizePx];
+            [self applyBrushOpacity:strokeObj.opacity];
+            if (self.touchIndicatorView && strokeObj.color) {
+                self.touchIndicatorView.backgroundColor = strokeObj.color;
+            }
+        }
+
+        CGPoint pt = [pts[self.currentPointIdx] CGPointValue];
         if (self.touchIndicatorView) {
             self.touchIndicatorView.hidden = NO;
             self.touchIndicatorView.center = pt;
@@ -541,7 +623,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
             phase = UITouchPhaseBegan;
             self.activeSyntheticTouch = [self createSyntheticTouchAtWindowPoint:pt inView:canvas window:win phase:phase];
             self.touchIsDown = YES;
-        } else if (self.currentPointIdx == (NSInteger)stroke.count - 1) {
+        } else if (self.currentPointIdx == (NSInteger)pts.count - 1) {
             phase = UITouchPhaseEnded;
             [self updateSyntheticTouch:self.activeSyntheticTouch toWindowPoint:pt phase:phase];
         } else {
@@ -569,7 +651,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         }
 
         self.currentPointIdx++;
-        if (self.currentPointIdx >= (NSInteger)stroke.count) {
+        if (self.currentPointIdx >= (NSInteger)pts.count) {
             self.currentStrokeIdx++;
             self.currentPointIdx = 0;
             self.penLiftCooldown = (self.drawSpeed >= PPDrawSpeedFast) ? 0 : 1;
@@ -579,7 +661,6 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
                                      (long)MIN(self.currentStrokeIdx, (NSInteger)total),
                                      (unsigned long)total,
                                      (long)pct];
-            // Always break so next stroke begins cleanly on next tick
             break;
         }
     }
@@ -622,10 +703,8 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     self.touchIndicatorView.hidden = YES;
     [self appendLog:msg];
     [self showStatusText:msg showControls:NO];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (!self.isDrawing) {
-            [self hideStatusBar];
-        }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.isDrawing) [self hideStatusBar];
     });
 }
 
@@ -655,11 +734,8 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         [provider loadObjectOfClass:[UIImage class] completionHandler:^(__kindof id<NSItemProviderReading> object, NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 UIImage *img = [object isKindOfClass:[UIImage class]] ? (UIImage *)object : nil;
-                if (img) {
-                    [self beginDrawingImage:img sourceLabel:@"相册图片"];
-                } else {
-                    [self showSimpleAlert:@"读取图片失败" message:error.localizedDescription ?: @"无法加载所选图片"];
-                }
+                if (img) [self beginDrawingImage:img sourceLabel:@"相册图片"];
+                else [self showSimpleAlert:@"读取图片失败" message:error.localizedDescription ?: @"无法加载所选图片"];
             });
         }];
     }
@@ -678,7 +754,7 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     }
 
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"AI 一句话画画"
-                                                                message:@"输入你想画的画面，AI 生成干净画稿后会自动在画布上一笔一笔画出来："
+                                                                message:@"输入你想画的画面，AI 生图后会自动调色/调粗细画到画布上："
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"例如：戴墨镜的柴犬、二次元白发少女";
@@ -690,11 +766,9 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         if (prompt.length == 0) return;
 
         [self showStatusText:@"AI 正在构思生图..." showControls:NO];
-        [self appendLog:[NSString stringWithFormat:@"请求 AI 生图：%@", prompt]];
         [PPAIGenerator generateImageWithPrompt:prompt style:self.drawStyle completion:^(UIImage *image, NSString *errorMessage) {
-            if (image) {
-                [self beginDrawingImage:image sourceLabel:[NSString stringWithFormat:@"AI:%@", prompt]];
-            } else {
+            if (image) [self beginDrawingImage:image sourceLabel:[NSString stringWithFormat:@"AI:%@", prompt]];
+            else {
                 [self hideStatusBar];
                 [self showSimpleAlert:@"AI 生图失败" message:errorMessage ?: @"未知错误"];
             }
@@ -709,28 +783,19 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
                                                                 message:hint ?: @"兼容 OpenAI / 硅基流动 / 各类中转站 /v1/images/generations 接口："
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"API 地址";
-        tf.text = [PPAIGenerator apiURL];
-        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+        tf.placeholder = @"API 地址"; tf.text = [PPAIGenerator apiURL];
     }];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"API Key (sk-...)";
-        tf.text = [PPAIGenerator apiKey];
-        tf.secureTextEntry = YES;
-        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+        tf.placeholder = @"API Key (sk-...)"; tf.text = [PPAIGenerator apiKey]; tf.secureTextEntry = YES;
     }];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"模型名 (如 black-forest-labs/FLUX.1-schnell)";
-        tf.text = [PPAIGenerator modelName];
-        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+        tf.placeholder = @"模型名"; tf.text = [PPAIGenerator modelName];
     }];
-
     [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         if (ac.textFields.count >= 3) {
             [PPAIGenerator setApiURL:ac.textFields[0].text];
             [PPAIGenerator setApiKey:ac.textFields[1].text];
             [PPAIGenerator setModelName:ac.textFields[2].text];
-            [self appendLog:@"已更新 AI 接口配置"];
         }
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -741,12 +806,8 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 
 - (UIViewController *)presenterViewController {
     UIViewController *vc = self.floatingWindow.rootViewController;
-    if (!vc) {
-        vc = [self palettaMainWindow].rootViewController;
-    }
-    while (vc.presentedViewController) {
-        vc = vc.presentedViewController;
-    }
+    if (!vc) vc = [self palettaMainWindow].rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
     return vc;
 }
 
@@ -758,9 +819,10 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
 
 - (NSString *)styleName {
     switch (self.drawStyle) {
-        case PPDrawStyleLineArt:  return @"极致线稿(768px)";
-        case PPDrawStyleDetailed: return @"超清精绘(900px)";
-        default:                  return @"素描排线(640px)";
+        case PPDrawStyleColor1to1:  return @"彩色1:1还原(28色)";
+        case PPDrawStyleColorUltra: return @"彩色超精绘(44色)";
+        case PPDrawStyleLineArt:    return @"黑白极致线稿";
+        default:                    return @"黑白素描排线";
     }
 }
 
@@ -790,24 +852,24 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     if (!top) return;
 
     BOOL hasCanvas = ([self findActiveCanvasView] != nil);
-    NSString *statusLine = hasCanvas ? @"画布已就绪 (建议画笔粗细 2~3px)" : @"未检测到画布（请先进入画布页）";
-    NSString *msg = [NSString stringWithFormat:@"%@\n画风：%@ ｜ 速度：%@ ｜ 尺寸：%@",
+    NSString *statusLine = hasCanvas ? @"画布已就绪 · 全自动控色与粗细" : @"未检测到画布（请先进入画布页）";
+    NSString *msg = [NSString stringWithFormat:@"%@\n模式：%@ ｜ 速度：%@ ｜ 尺寸：%@",
                      statusLine, [self styleName], [self speedName], [self sizeName]];
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PalettaAI v1.1.2"
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PalettaAI v2.0 全自动彩绘"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"从相册选图 → 自动逐笔手绘" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [sheet addAction:[UIAlertAction actionWithTitle:@"从相册选图 → 自动1:1手绘" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self openPhotoPicker];
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"AI 一句话生图 → 自动逐笔手绘" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [sheet addAction:[UIAlertAction actionWithTitle:@"AI 一句话生图 → 自动1:1手绘" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self openAIPromptDialog];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"切换画风（当前：%@）", [self styleName]] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        self.drawStyle = (self.drawStyle + 1) % 3;
+        self.drawStyle = (self.drawStyle + 1) % 4;
         [[NSUserDefaults standardUserDefaults] setInteger:self.drawStyle forKey:kPPPrefStyleKey];
         [self showMainMenu];
     }]];
@@ -824,16 +886,12 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
         [self showMainMenu];
     }]];
 
+    [sheet addAction:[UIAlertAction actionWithTitle:@"快速测试：自动换色（红→蓝→绿）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self testAutoColorSwitch];
+    }]];
+
     [sheet addAction:[UIAlertAction actionWithTitle:@"AI 接口设置（API Key / 模型）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self openAPISettingsWithHint:nil];
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"精准补扫：全局换色+滑块参数（自动复制）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self scanBrushAndColorAPIs];
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"实测：自动把画笔粗细改成 30%" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self testAutoAdjustBrushSlider];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"查看调试日志" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
@@ -859,164 +917,6 @@ typedef NS_ENUM(NSInteger, PPDrawSize) {
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
     [top presentViewController:ac animated:YES completion:nil];
-}
-
-
-#pragma mark - Targeted v1.1.2 Color / Brush / Slider Deep Scanner
-
-- (NSArray<NSString *> *)allMethodsForClass:(Class)cls filterKeywords:(NSArray<NSString *> *)kws limit:(NSUInteger)limit {
-    if (!cls) return @[];
-    NSMutableArray<NSString *> *res = [NSMutableArray array];
-
-    Class meta = object_getClass((id)cls);
-    unsigned int cmCount = 0;
-    Method *cmethods = class_copyMethodList(meta, &cmCount);
-    for (unsigned int i = 0; i < cmCount && res.count < limit; i++) {
-        NSString *sel = NSStringFromSelector(method_getName(cmethods[i]));
-        if (kws.count == 0) {
-            [res addObject:[NSString stringWithFormat:@"+%@", sel]];
-        } else {
-            NSString *low = sel.lowercaseString;
-            for (NSString *kw in kws) {
-                if ([low containsString:kw]) {
-                    [res addObject:[NSString stringWithFormat:@"+%@", sel]];
-                    break;
-                }
-            }
-        }
-    }
-    if (cmethods) free(cmethods);
-
-    unsigned int mCount = 0;
-    Method *methods = class_copyMethodList(cls, &mCount);
-    for (unsigned int i = 0; i < mCount && res.count < limit; i++) {
-        NSString *sel = NSStringFromSelector(method_getName(methods[i]));
-        if ([sel hasPrefix:@".cxx"]) continue;
-        if (kws.count == 0) {
-            [res addObject:[NSString stringWithFormat:@"-%@", sel]];
-        } else {
-            NSString *low = sel.lowercaseString;
-            for (NSString *kw in kws) {
-                if ([low containsString:kw]) {
-                    [res addObject:[NSString stringWithFormat:@"-%@", sel]];
-                    break;
-                }
-            }
-        }
-    }
-    if (methods) free(methods);
-    return res;
-}
-
-- (UIView *)findViewOfClassNameContaining:(NSString *)substr inView:(UIView *)root {
-    if (!root) return nil;
-    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:root];
-    while (q.count > 0) {
-        UIView *cur = q.firstObject;
-        [q removeObjectAtIndex:0];
-        if ([NSStringFromClass([cur class]) containsString:substr]) {
-            return cur;
-        }
-        for (UIView *sub in cur.subviews) [q addObject:sub];
-    }
-    return nil;
-}
-
-- (void)testAutoAdjustBrushSlider {
-    UIWindow *win = [self palettaMainWindow];
-    UIView *sizeBox = [self findViewOfClassNameContaining:@"CALProCanvasBrushSizeSlider" inView:win];
-    if (!sizeBox) {
-        [self showSimpleAlert:@"未找到粗细滑块" message:@"请确保当前在画布页面内。"];
-        return;
-    }
-    SEL sliderSel = NSSelectorFromString(@"slider");
-    if (![sizeBox respondsToSelector:sliderSel]) {
-        [self showSimpleAlert:@"无 slider 属性" message:@"未能读取粗细滑块内部控件。"];
-        return;
-    }
-    id sliderObj = ((id (*)(id, SEL))objc_msgSend)(sizeBox, sliderSel);
-    if (![sliderObj isKindOfClass:[UISlider class]]) {
-        [self showSimpleAlert:@"类型不匹配" message:[NSString stringWithFormat:@"slider 实际类型：%@", NSStringFromClass([sliderObj class])]];
-        return;
-    }
-    UISlider *s = (UISlider *)sliderObj;
-    float oldVal = s.value;
-    float targetVal = s.minimumValue + (s.maximumValue - s.minimumValue) * 0.30f;
-    [s setValue:targetVal animated:YES];
-    [s sendActionsForControlEvents:UIControlEventValueChanged];
-    NSString *msg = [NSString stringWithFormat:@"滑块范围: %.2f ~ %.2f\n原值: %.2f -> 新值: %.2f\n请看左下角画笔粗细数字有没有跟着变！",
-                     s.minimumValue, s.maximumValue, oldVal, targetVal];
-    [self showSimpleAlert:@"粗细滑块测试完成" message:msg];
-}
-
-- (void)scanBrushAndColorAPIs {
-    NSMutableArray<NSString *> *out = [NSMutableArray array];
-    [out addObject:@"=== PalettaAI v1.1.2 全局换色与画笔引擎精准补扫 ==="];
-
-    // 1. Slider value ranges
-    UIWindow *win = [self palettaMainWindow];
-    UIView *sizeBox = [self findViewOfClassNameContaining:@"CALProCanvasBrushSizeSlider" inView:win];
-    UIView *opacBox = [self findViewOfClassNameContaining:@"CALProCanvasBrushOpacitySlider" inView:win];
-    SEL sliderSel = NSSelectorFromString(@"slider");
-    if (sizeBox && [sizeBox respondsToSelector:sliderSel]) {
-        UISlider *s = ((id (*)(id, SEL))objc_msgSend)(sizeBox, sliderSel);
-        if ([s isKindOfClass:[UISlider class]]) {
-            [out addObject:[NSString stringWithFormat:@"SizeSlider: min=%.2f max=%.2f cur=%.2f targets=%@",
-                            s.minimumValue, s.maximumValue, s.value, s.allTargets]];
-        }
-    }
-    if (opacBox && [opacBox respondsToSelector:sliderSel]) {
-        UISlider *s = ((id (*)(id, SEL))objc_msgSend)(opacBox, sliderSel);
-        if ([s isKindOfClass:[UISlider class]]) {
-            [out addObject:[NSString stringWithFormat:@"OpacitySlider: min=%.2f max=%.2f cur=%.2f",
-                            s.minimumValue, s.maximumValue, s.value]];
-        }
-    }
-
-    // 2. Full color/brush/size methods of CALCanvasViewManager, CALBrushManager, CALBrushEntity
-    NSArray<NSString *> *coreClasses = @[@"CALCanvasViewManager", @"CALBrushManager", @"CALBrushEntity", @"CALProCanvasViewController", @"MediBang_Pro.CALProCanvasViewController"];
-    NSArray<NSString *> *coreKws = @[@"color", @"rgb", @"hsv", @"brush", @"size", @"width", @"opac", @"alpha", @"pen", @"tool", @"main", @"sub", @"fore", @"back", @"current", @"select", @"set"];
-    [out addObject:@"--- 核心类方法 ---"];
-    for (NSString *cName in coreClasses) {
-        Class c = NSClassFromString(cName);
-        if (!c) continue;
-        NSArray *ms = [self allMethodsForClass:c filterKeywords:coreKws limit:40];
-        [out addObject:[NSString stringWithFormat:@"* %@ (%lu): %@", cName, (unsigned long)ms.count, [ms componentsJoinedByString:@", "]]];
-    }
-
-    // 3. Scan ALL classes in main binary for global Color / Paint / Draw / Tool / Document managers
-    [out addObject:@"--- 全局 Color/Paint/Engine 管理类 ---"];
-    const char *execPath = [NSBundle mainBundle].executablePath.UTF8String;
-    if (execPath) {
-        unsigned int clsCount = 0;
-        const char **clsNames = objc_copyClassNamesForImage(execPath, &clsCount);
-        int matched = 0;
-        NSArray<NSString *> *colorKws = @[@"setcolor", @"maincolor", @"subcolor", @"forecolor", @"foregroundcolor", @"brushcolor", @"currentcolor", @"setred", @"setrgb", @"setbrush", @"setsize", @"setwidth", @"setalpha", @"setopacity", @"shared"];
-        for (unsigned int i = 0; i < clsCount && matched < 45; i++) {
-            NSString *name = [NSString stringWithUTF8String:clsNames[i]];
-            if ([name hasPrefix:@"_Tt"] || [name containsString:@"Cell"] || [name containsString:@"Button"] || [name containsString:@"ViewController"]) continue;
-            Class c = NSClassFromString(name);
-            NSArray *ms = [self allMethodsForClass:c filterKeywords:colorKws limit:12];
-            if (ms.count >= 2) {
-                [out addObject:[NSString stringWithFormat:@"# %@: %@", name, [ms componentsJoinedByString:@", "]]];
-                matched++;
-            }
-        }
-        if (clsNames) free(clsNames);
-    }
-
-    NSString *report = [out componentsJoinedByString:@"\n"];
-    [UIPasteboard generalPasteboard].string = report;
-
-    NSString *preview = report.length > 900 ? [[report substringToIndex:900] stringByAppendingString:@"\n...(完整结果已自动复制到剪贴板)"] : report;
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"补扫完成（已自动复制）"
-                                                                message:preview
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"再次复制全部" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [UIPasteboard generalPasteboard].string = report;
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
-    [[self presenterViewController] presentViewController:ac animated:YES completion:nil];
 }
 
 @end

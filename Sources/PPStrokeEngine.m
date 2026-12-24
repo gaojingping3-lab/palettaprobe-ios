@@ -4,10 +4,20 @@
 #import <stdlib.h>
 #import <string.h>
 
+@implementation PPStroke
+@end
+
 typedef struct {
     float x;
     float y;
 } PPFPoint;
+
+typedef struct {
+    float r;
+    float g;
+    float b;
+    int count;
+} PPColorCluster;
 
 static inline float pp_dist2(PPFPoint a, PPFPoint b) {
     float dx = a.x - b.x;
@@ -47,7 +57,6 @@ static void pp_douglasPeucker(const PPFPoint *pts, int start, int end, float eps
     }
 }
 
-/// Fast bounded Zhang-Suen 1-pixel skeleton thinning
 static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
     int minX = w, maxX = 0, minY = h, maxY = 0;
     for (int y = 1; y < h - 1; y++) {
@@ -123,20 +132,93 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
     free(marker);
 }
 
+static uint8_t *pp_renderImageRGBA(UIImage *image, int gw, int gh) {
+    size_t rgbaSize = (size_t)(gw * gh * 4);
+    uint8_t *rgba = (uint8_t *)calloc(rgbaSize, 1);
+    if (!rgba) return NULL;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(rgba, (size_t)gw, (size_t)gh, 8, (size_t)(gw * 4), cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(rgba);
+        return NULL;
+    }
+
+    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+    CGContextFillRect(ctx, CGRectMake(0, 0, gw, gh));
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    UIGraphicsPushContext(ctx);
+    CGContextTranslateCTM(ctx, 0, gh);
+    CGContextScaleCTM(ctx, 1.0, -1.0);
+    [image drawInRect:CGRectMake(0, 0, gw, gh)];
+    UIGraphicsPopContext();
+    CGContextRelease(ctx);
+    return rgba;
+}
+
+static inline int pp_colorDistSq(int r1, int g1, int b1, int r2, int g2, int b2) {
+    int dr = r1 - r2;
+    int dg = g1 - g2;
+    int db = b1 - b2;
+    return dr * dr + dg * dg + db * db;
+}
+
+static inline void pp_paintDiskOnBuffer(uint8_t *buf, int w, int h, int cx, int cy, int rad, uint8_t r, uint8_t g, uint8_t b) {
+    int r2 = rad * rad;
+    int y0 = MAX(0, cy - rad);
+    int y1 = MIN(h - 1, cy + rad);
+    int x0 = MAX(0, cx - rad);
+    int x1 = MIN(w - 1, cx + rad);
+    for (int y = y0; y <= y1; y++) {
+        int dy = y - cy;
+        int dy2 = dy * dy;
+        int row = y * w;
+        for (int x = x0; x <= x1; x++) {
+            int dx = x - cx;
+            if (dx * dx + dy2 <= r2) {
+                int idx = (row + x) * 3;
+                buf[idx + 0] = r;
+                buf[idx + 1] = g;
+                buf[idx + 2] = b;
+            }
+        }
+    }
+}
+
 @implementation PPStrokeEngine
 
-+ (NSArray<NSArray<NSValue *> *> *)strokesFromImage:(UIImage *)image
-                                           drawRect:(CGRect)drawRect
-                                              style:(PPDrawStyle)style {
++ (PPStroke *)makeStrokeWithPoints:(NSArray<NSValue *> *)pts color:(UIColor *)color sizePx:(CGFloat)sizePx opacity:(CGFloat)opacity {
+    PPStroke *s = [[PPStroke alloc] init];
+    s.points = pts;
+    s.color = color;
+    s.brushSizePx = sizePx;
+    s.opacity = opacity;
+    return s;
+}
+
++ (NSArray<PPStroke *> *)strokesFromImage:(UIImage *)image
+                                 drawRect:(CGRect)drawRect
+                                    style:(PPDrawStyle)style {
     if (!image || drawRect.size.width < 20 || drawRect.size.height < 20) {
         return @[];
     }
+    if (style == PPDrawStyleColor1to1 || style == PPDrawStyleColorUltra) {
+        return [self colorStrokesFromImage:image drawRect:drawRect ultra:(style == PPDrawStyleColorUltra)];
+    }
+    return [self monoStrokesFromImage:image drawRect:drawRect style:style];
+}
 
-    // High-resolution working grid to preserve 1px eyelashes, lips, whiskers, and hair strands
-    int maxGrid = (style == PPDrawStyleDetailed) ? 900 : ((style == PPDrawStyleSketch) ? 640 : 768);
+#pragma mark - Full-Color 1:1 Coarse-to-Fine Engine
+
++ (NSArray<PPStroke *> *)colorStrokesFromImage:(UIImage *)image
+                                      drawRect:(CGRect)drawRect
+                                         ultra:(BOOL)ultra {
     CGSize srcSize = image.size;
     if (srcSize.width < 1 || srcSize.height < 1) return @[];
 
+    int maxGrid = ultra ? 280 : 220;
     CGFloat aspect = srcSize.width / srcSize.height;
     int gw = maxGrid;
     int gh = maxGrid;
@@ -150,28 +232,306 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
     CGFloat offsetX = drawRect.origin.x + (drawRect.size.width - gw * scale) * 0.5;
     CGFloat offsetY = drawRect.origin.y + (drawRect.size.height - gh * scale) * 0.5;
 
-    size_t rgbaSize = (size_t)(gw * gh * 4);
-    uint8_t *rgba = (uint8_t *)calloc(rgbaSize, 1);
+    uint8_t *rgba = pp_renderImageRGBA(image, gw, gh);
     if (!rgba) return @[];
 
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(rgba, (size_t)gw, (size_t)gh, 8, (size_t)(gw * 4), cs,
-                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(cs);
-    if (!ctx) {
-        free(rgba);
+    int total = gw * gh;
+    // Software canvas preview initialized to pure white (255,255,255)
+    uint8_t *canvasBuf = (uint8_t *)malloc((size_t)(total * 3));
+    uint8_t *labelBuf = (uint8_t *)calloc((size_t)total, 1);
+    if (!canvasBuf || !labelBuf) {
+        free(rgba); free(canvasBuf); free(labelBuf);
+        return @[];
+    }
+    memset(canvasBuf, 255, (size_t)(total * 3));
+
+    // Step 1: Fast K-Means++ color palette extraction
+    int K = ultra ? 44 : 28;
+    PPColorCluster *clusters = (PPColorCluster *)calloc((size_t)K, sizeof(PPColorCluster));
+    if (!clusters) {
+        free(rgba); free(canvasBuf); free(labelBuf);
         return @[];
     }
 
-    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
-    CGContextFillRect(ctx, CGRectMake(0, 0, gw, gh));
-    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-    UIGraphicsPushContext(ctx);
-    CGContextTranslateCTM(ctx, 0, gh);
-    CGContextScaleCTM(ctx, 1.0, -1.0);
-    [image drawInRect:CGRectMake(0, 0, gw, gh)];
-    UIGraphicsPopContext();
-    CGContextRelease(ctx);
+    // Subsample up to 4000 pixels for fast clustering
+    int sampleStep = MAX(1, total / 4000);
+    int sampleCount = 0;
+    for (int i = 0; i < total; i += sampleStep) sampleCount++;
+    int *samples = (int *)malloc((size_t)sampleCount * sizeof(int));
+    int si = 0;
+    for (int i = 0; i < total && si < sampleCount; i += sampleStep) {
+        samples[si++] = i;
+    }
+
+    // Seed K-Means++ deterministically
+    int firstIdx = samples[sampleCount / 2];
+    clusters[0].r = rgba[firstIdx * 4 + 0];
+    clusters[0].g = rgba[firstIdx * 4 + 1];
+    clusters[0].b = rgba[firstIdx * 4 + 2];
+
+    for (int c = 1; c < K; c++) {
+        int bestPix = samples[0];
+        int bestDist = -1;
+        for (int s = 0; s < sampleCount; s++) {
+            int p = samples[s];
+            int pr = rgba[p * 4 + 0], pg = rgba[p * 4 + 1], pb = rgba[p * 4 + 2];
+            int minD = INT_MAX;
+            for (int k = 0; k < c; k++) {
+                int d = pp_colorDistSq(pr, pg, pb, (int)clusters[k].r, (int)clusters[k].g, (int)clusters[k].b);
+                if (d < minD) minD = d;
+            }
+            if (minD > bestDist) {
+                bestDist = minD;
+                bestPix = p;
+            }
+        }
+        clusters[c].r = rgba[bestPix * 4 + 0];
+        clusters[c].g = rgba[bestPix * 4 + 1];
+        clusters[c].b = rgba[bestPix * 4 + 2];
+    }
+
+    // 7 K-Means iterations
+    float *sumR = (float *)calloc((size_t)K, sizeof(float));
+    float *sumG = (float *)calloc((size_t)K, sizeof(float));
+    float *sumB = (float *)calloc((size_t)K, sizeof(float));
+    int *cnt = (int *)calloc((size_t)K, sizeof(int));
+
+    for (int iter = 0; iter < 7; iter++) {
+        memset(sumR, 0, (size_t)K * sizeof(float));
+        memset(sumG, 0, (size_t)K * sizeof(float));
+        memset(sumB, 0, (size_t)K * sizeof(float));
+        memset(cnt, 0, (size_t)K * sizeof(int));
+
+        for (int s = 0; s < sampleCount; s++) {
+            int p = samples[s];
+            int pr = rgba[p * 4 + 0], pg = rgba[p * 4 + 1], pb = rgba[p * 4 + 2];
+            int bestK = 0;
+            int minD = INT_MAX;
+            for (int k = 0; k < K; k++) {
+                int d = pp_colorDistSq(pr, pg, pb, (int)clusters[k].r, (int)clusters[k].g, (int)clusters[k].b);
+                if (d < minD) {
+                    minD = d;
+                    bestK = k;
+                }
+            }
+            sumR[bestK] += pr;
+            sumG[bestK] += pg;
+            sumB[bestK] += pb;
+            cnt[bestK]++;
+        }
+        for (int k = 0; k < K; k++) {
+            if (cnt[k] > 0) {
+                clusters[k].r = sumR[k] / cnt[k];
+                clusters[k].g = sumG[k] / cnt[k];
+                clusters[k].b = sumB[k] / cnt[k];
+                clusters[k].count = cnt[k];
+            }
+        }
+    }
+    free(sumR); free(sumG); free(sumB); free(cnt); free(samples);
+
+    // Assign every pixel to nearest cluster & count exact frequencies
+    for (int k = 0; k < K; k++) clusters[k].count = 0;
+    for (int i = 0; i < total; i++) {
+        int pr = rgba[i * 4 + 0], pg = rgba[i * 4 + 1], pb = rgba[i * 4 + 2];
+        int bestK = 0;
+        int minD = INT_MAX;
+        for (int k = 0; k < K; k++) {
+            int d = pp_colorDistSq(pr, pg, pb, (int)clusters[k].r, (int)clusters[k].g, (int)clusters[k].b);
+            if (d < minD) {
+                minD = d;
+                bestK = k;
+            }
+        }
+        labelBuf[i] = (uint8_t)bestK;
+        clusters[bestK].count++;
+    }
+
+    // Order clusters by descending area (paint large backgrounds/base colors first!)
+    int *order = (int *)malloc((size_t)K * sizeof(int));
+    for (int k = 0; k < K; k++) order[k] = k;
+    for (int i = 0; i < K - 1; i++) {
+        for (int j = i + 1; j < K; j++) {
+            if (clusters[order[j]].count > clusters[order[i]].count) {
+                int tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+            }
+        }
+    }
+
+    NSMutableArray<PPStroke *> *allStrokes = [NSMutableArray array];
+
+    // Helper block to emit color-grouped scanline passes at a given brush size & error threshold
+    void (^emitColorPass)(int rowStep, CGFloat brushPx, int minRun, int errorThreshSq, BOOL skipWhite) =
+    ^(int rowStep, CGFloat brushPx, int minRun, int errorThreshSq, BOOL skipWhite) {
+        int paintRad = MAX(1, (int)round((brushPx * 0.45) / scale));
+        for (int oi = 0; oi < K; oi++) {
+            int k = order[oi];
+            if (clusters[k].count < 4) continue;
+            uint8_t cr = (uint8_t)roundf(clusters[k].r);
+            uint8_t cg = (uint8_t)roundf(clusters[k].g);
+            uint8_t cb = (uint8_t)roundf(clusters[k].b);
+            if (skipWhite && cr > 246 && cg > 246 && cb > 246) continue;
+
+            UIColor *uColor = [UIColor colorWithRed:cr / 255.0 green:cg / 255.0 blue:cb / 255.0 alpha:1.0];
+            BOOL flip = NO;
+
+            for (int y = rowStep / 2; y < gh; y += rowStep) {
+                int row = y * gw;
+                int runStart = -1;
+                for (int x = 0; x <= gw; x++) {
+                    BOOL match = NO;
+                    if (x < gw && labelBuf[row + x] == k) {
+                        if (errorThreshSq <= 0) {
+                            match = YES;
+                        } else {
+                            int bi = (row + x) * 3;
+                            int d2 = pp_colorDistSq(cr, cg, cb, canvasBuf[bi], canvasBuf[bi + 1], canvasBuf[bi + 2]);
+                            if (d2 >= errorThreshSq) match = YES;
+                        }
+                    }
+
+                    if (match && runStart < 0) {
+                        runStart = x;
+                    } else if (!match && runStart >= 0) {
+                        int runLen = x - runStart;
+                        if (runLen >= minRun) {
+                            int xEnd = x - 1;
+                            // Update software preview buffer
+                            for (int px = runStart; px <= xEnd; px += MAX(1, paintRad)) {
+                                pp_paintDiskOnBuffer(canvasBuf, gw, gh, px, y, paintRad, cr, cg, cb);
+                            }
+                            pp_paintDiskOnBuffer(canvasBuf, gw, gh, xEnd, y, paintRad, cr, cg, cb);
+
+                            CGPoint p1 = CGPointMake(offsetX + runStart * scale, offsetY + y * scale);
+                            CGPoint p2 = CGPointMake(offsetX + xEnd * scale, offsetY + y * scale);
+                            if (runLen == 1) {
+                                p2 = CGPointMake(p1.x + 1.0, p1.y + 0.5);
+                            }
+                            NSArray *raw = flip ? @[[NSValue valueWithCGPoint:p2], [NSValue valueWithCGPoint:p1]]
+                                                : @[[NSValue valueWithCGPoint:p1], [NSValue valueWithCGPoint:p2]];
+                            CGFloat ptStep = MAX(2.0, brushPx * 0.40);
+                            NSArray<NSValue *> *pts = [self resampleStroke:raw step:ptStep];
+                            [allStrokes addObject:[self makeStrokeWithPoints:pts color:uColor sizePx:brushPx opacity:1.0]];
+                            flip = !flip;
+                        }
+                        runStart = -1;
+                    }
+                }
+            }
+        }
+    };
+
+    // Pass 1: Coarse base fill (18px brush, zero white gaps)
+    int step1 = MAX(3, (int)round(9.0 / scale));
+    emitColorPass(step1, 18.0, 2, 0, YES);
+
+    // Pass 2: Medium detail refinement (7.5px brush, error-driven)
+    int step2 = MAX(2, (int)round(4.0 / scale));
+    emitColorPass(step2, 7.5, 1, 24 * 24, NO);
+
+    // Pass 3a: Fine detail & eye/lip highlights (3.4px brush, error-driven)
+    int step3 = MAX(1, (int)round(2.1 / scale));
+    emitColorPass(step3, 3.4, 1, (ultra ? 26 * 26 : 34 * 34), NO);
+
+    free(order);
+    free(clusters);
+    free(labelBuf);
+    free(canvasBuf);
+    free(rgba);
+
+    // Pass 3b: Crisp dark outline overlay on top so eyes, lashes, and contours pop 1:1!
+    NSArray<PPStroke *> *outlines = [self crispOutlineOverlayFromImage:image drawRect:drawRect];
+    [allStrokes addObjectsFromArray:outlines];
+
+    NSUInteger cap = ultra ? 6000 : 4200;
+    if (allStrokes.count > cap) {
+        return [allStrokes subarrayWithRange:NSMakeRange(0, cap)];
+    }
+    return allStrokes;
+}
+
++ (NSArray<PPStroke *> *)crispOutlineOverlayFromImage:(UIImage *)image drawRect:(CGRect)drawRect {
+    // Extract clean strong dark edges only (512px) for final 1:1 sharpening
+    CGSize srcSize = image.size;
+    int maxGrid = 512;
+    CGFloat aspect = srcSize.width / srcSize.height;
+    int gw = maxGrid, gh = maxGrid;
+    if (aspect >= 1.0) gh = MAX(64, (int)round((double)maxGrid / aspect));
+    else gw = MAX(64, (int)round((double)maxGrid * aspect));
+
+    CGFloat scale = MIN(drawRect.size.width / (CGFloat)gw, drawRect.size.height / (CGFloat)gh);
+    CGFloat offsetX = drawRect.origin.x + (drawRect.size.width - gw * scale) * 0.5;
+    CGFloat offsetY = drawRect.origin.y + (drawRect.size.height - gh * scale) * 0.5;
+
+    uint8_t *rgba = pp_renderImageRGBA(image, gw, gh);
+    if (!rgba) return @[];
+
+    int total = gw * gh;
+    uint8_t *gray = (uint8_t *)malloc((size_t)total);
+    uint8_t *edge = (uint8_t *)calloc((size_t)total, 1);
+    if (!gray || !edge) {
+        free(rgba); free(gray); free(edge);
+        return @[];
+    }
+
+    for (int i = 0; i < total; i++) {
+        gray[i] = (uint8_t)((77 * rgba[i * 4] + 150 * rgba[i * 4 + 1] + 29 * rgba[i * 4 + 2]) >> 8);
+    }
+    free(rgba);
+
+    // Only keep dark strong edges (true outlines/eyelashes, avoiding noisy texture)
+    for (int y = 1; y < gh - 1; y++) {
+        int r0 = (y - 1) * gw, r1 = y * gw, r2 = (y + 1) * gw;
+        for (int x = 1; x < gw - 1; x++) {
+            if (gray[r1 + x] > 115) continue;
+            int gx = -gray[r0 + x - 1] + gray[r0 + x + 1]
+                     - 2 * gray[r1 + x - 1] + 2 * gray[r1 + x + 1]
+                     - gray[r2 + x - 1] + gray[r2 + x + 1];
+            int gy = -gray[r0 + x - 1] - 2 * gray[r0 + x] - gray[r0 + x + 1]
+                     + gray[r2 + x - 1] + 2 * gray[r2 + x] + gray[r2 + x + 1];
+            int m = (int)sqrtf((float)(gx * gx + gy * gy)) >> 2;
+            if (m >= 42 || gray[r1 + x] < 48) {
+                edge[r1 + x] = 1;
+            }
+        }
+    }
+    free(gray);
+
+    pp_zhangSuenThinning(edge, gw, gh, 10);
+    NSArray<NSArray<NSValue *> *> *paths = [self tracePathsFromEdge:edge width:gw height:gh
+                                                            offsetX:offsetX offsetY:offsetY scale:scale
+                                                                eps:0.55f resampleStep:1.6 minChain:4];
+    free(edge);
+
+    UIColor *inkColor = [UIColor colorWithRed:0.08 green:0.07 blue:0.09 alpha:1.0];
+    NSMutableArray<PPStroke *> *res = [NSMutableArray array];
+    NSUInteger limit = MIN(paths.count, (NSUInteger)650);
+    for (NSUInteger i = 0; i < limit; i++) {
+        [res addObject:[self makeStrokeWithPoints:paths[i] color:inkColor sizePx:2.0 opacity:0.90]];
+    }
+    return res;
+}
+
+#pragma mark - Monochrome High-Precision Line Art & Sketch Engine
+
++ (NSArray<PPStroke *> *)monoStrokesFromImage:(UIImage *)image
+                                     drawRect:(CGRect)drawRect
+                                        style:(PPDrawStyle)style {
+    int maxGrid = (style == PPDrawStyleSketch) ? 640 : 768;
+    CGSize srcSize = image.size;
+    if (srcSize.width < 1 || srcSize.height < 1) return @[];
+
+    CGFloat aspect = srcSize.width / srcSize.height;
+    int gw = maxGrid, gh = maxGrid;
+    if (aspect >= 1.0) gh = MAX(64, (int)round((double)maxGrid / aspect));
+    else gw = MAX(64, (int)round((double)maxGrid * aspect));
+
+    CGFloat scale = MIN(drawRect.size.width / (CGFloat)gw, drawRect.size.height / (CGFloat)gh);
+    CGFloat offsetX = drawRect.origin.x + (drawRect.size.width - gw * scale) * 0.5;
+    CGFloat offsetY = drawRect.origin.y + (drawRect.size.height - gh * scale) * 0.5;
+
+    uint8_t *rgba = pp_renderImageRGBA(image, gw, gh);
+    if (!rgba) return @[];
 
     int total = gw * gh;
     uint8_t *gray = (uint8_t *)malloc((size_t)total);
@@ -184,10 +544,7 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
 
     int brightCount = 0;
     for (int i = 0; i < total; i++) {
-        uint8_t r = rgba[i * 4 + 0];
-        uint8_t g = rgba[i * 4 + 1];
-        uint8_t b = rgba[i * 4 + 2];
-        uint8_t lum = (uint8_t)((77 * r + 150 * g + 29 * b) >> 8);
+        uint8_t lum = (uint8_t)((77 * rgba[i * 4] + 150 * rgba[i * 4 + 1] + 29 * rgba[i * 4 + 2]) >> 8);
         gray[i] = lum;
         if (lum > 215) brightCount++;
     }
@@ -196,60 +553,44 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
     BOOL isLightLineArt = ((float)brightCount / (float)total) > 0.58f;
 
     if (isLightLineArt) {
-        // Fast integral image for local adaptive fine-line extraction (captures pale lips, eyelashes, whiskers)
         int iw = gw + 1;
         int32_t *integral = (int32_t *)calloc((size_t)(iw * (gh + 1)), sizeof(int32_t));
         if (integral) {
             for (int y = 0; y < gh; y++) {
                 int32_t rowSum = 0;
-                int gRow = y * gw;
-                int iPrev = y * iw;
-                int iCurr = (y + 1) * iw;
+                int gRow = y * gw, iPrev = y * iw, iCurr = (y + 1) * iw;
                 for (int x = 0; x < gw; x++) {
                     rowSum += gray[gRow + x];
                     integral[iCurr + x + 1] = integral[iPrev + x + 1] + rowSum;
                 }
             }
-
             int rad = 7;
-            int localDelta = (style == PPDrawStyleDetailed) ? 10 : 13;
             for (int y = 1; y < gh - 1; y++) {
-                int y0 = MAX(0, y - rad);
-                int y1 = MIN(gh - 1, y + rad);
-                int r0 = y0 * iw;
-                int r1 = (y1 + 1) * iw;
-                int row = y * gw;
+                int y0 = MAX(0, y - rad), y1 = MIN(gh - 1, y + rad);
+                int r0 = y0 * iw, r1 = (y1 + 1) * iw, row = y * gw;
                 for (int x = 1; x < gw - 1; x++) {
                     uint8_t px = gray[row + x];
                     if (px < 178) {
                         edge[row + x] = 1;
                     } else if (px < 242) {
-                        int x0 = MAX(0, x - rad);
-                        int x1 = MIN(gw - 1, x + rad);
+                        int x0 = MAX(0, x - rad), x1 = MIN(gw - 1, x + rad);
                         int area = (x1 - x0 + 1) * (y1 - y0 + 1);
                         int32_t sum = integral[r1 + x1 + 1] - integral[r0 + x1 + 1]
                                     - integral[r1 + x0] + integral[r0 + x0];
-                        int mean = sum / area;
-                        if (mean - (int)px >= localDelta) {
-                            edge[row + x] = 1;
-                        }
+                        if ((sum / area) - (int)px >= 13) edge[row + x] = 1;
                     }
                 }
             }
             free(integral);
         }
 
-        // Detect thick solid-black interiors (pupils, bold upper eyelashes, dark choker) via 2px erosion
         uint8_t *dark = (uint8_t *)calloc((size_t)total, 1);
         if (dark) {
-            for (int i = 0; i < total; i++) {
-                if (gray[i] < 105) dark[i] = 1;
-            }
+            for (int i = 0; i < total; i++) if (gray[i] < 105) dark[i] = 1;
             for (int y = 1; y < gh - 1; y++) {
                 int row = y * gw;
                 for (int x = 1; x < gw - 1; x++) {
                     if (!dark[row + x]) continue;
-                    // 3x3 erosion (>= 3px thick dark ink: captures pupils, bold eyelashes, choker)
                     if (dark[row - gw + x - 1] && dark[row - gw + x] && dark[row - gw + x + 1] &&
                         dark[row + x - 1]      &&                        dark[row + x + 1] &&
                         dark[row + gw + x - 1] && dark[row + gw + x] && dark[row + gw + x + 1]) {
@@ -260,7 +601,6 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
             free(dark);
         }
     } else {
-        // Full-tone photo: 3x3 Gaussian blur + Sobel + adaptive percentile threshold
         uint8_t *blur = (uint8_t *)malloc((size_t)total);
         uint16_t *mag = (uint16_t *)calloc((size_t)total, sizeof(uint16_t));
         int hist[256] = {0};
@@ -289,33 +629,70 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
                     hist[m]++;
                 }
             }
-            float keepRatio = (style == PPDrawStyleDetailed) ? 0.18f : 0.13f;
-            int targetPixels = (int)(total * keepRatio);
-            int acc = 0;
-            int thresh = 36;
-            for (int v = 255; v >= 14; v--) {
+            int targetPixels = (int)(total * 0.14f);
+            int acc = 0, thresh = 36;
+            for (int v = 255; v >= 16; v--) {
                 acc += hist[v];
-                if (acc >= targetPixels) {
-                    thresh = v;
-                    break;
-                }
+                if (acc >= targetPixels) { thresh = v; break; }
             }
-            if (thresh < 16) thresh = 16;
-            for (int i = 0; i < total; i++) {
-                if (mag[i] >= thresh) edge[i] = 1;
-            }
+            for (int i = 0; i < total; i++) if (mag[i] >= thresh) edge[i] = 1;
         }
-        free(blur);
-        free(mag);
+        free(blur); free(mag);
     }
 
-    // Thin foreground lines into crisp 1px centerlines
     pp_zhangSuenThinning(edge, gw, gh, 14);
+    NSArray<NSArray<NSValue *> *> *ordered = [self tracePathsFromEdge:edge width:gw height:gh
+                                                              offsetX:offsetX offsetY:offsetY scale:scale
+                                                                  eps:0.42f resampleStep:1.25 minChain:3];
 
-    // Trace 8-connected paths with strong direction continuity
+    UIColor *black = [UIColor blackColor];
+    NSMutableArray<PPStroke *> *strokes = [NSMutableArray array];
+    for (NSArray<NSValue *> *pts in ordered) {
+        [strokes addObject:[self makeStrokeWithPoints:pts color:black sizePx:2.2 opacity:1.0]];
+    }
+
+    if (isLightLineArt) {
+        int fillSpacing = MAX(1, (int)round(1.1 / scale));
+        NSArray<NSArray<NSValue *> *> *solidPaths = [self fillPathsFromMask:solidFill width:gw height:gh
+                                                                    spacing:fillSpacing
+                                                                    offsetX:offsetX offsetY:offsetY scale:scale];
+        for (NSArray<NSValue *> *pts in solidPaths) {
+            [strokes addObject:[self makeStrokeWithPoints:pts color:black sizePx:2.8 opacity:1.0]];
+        }
+    }
+
+    if (style == PPDrawStyleSketch) {
+        NSArray<NSArray<NSValue *> *> *h1 = [self hatchPathsFromGray:gray width:gw height:gh threshold:130 spacing:11 diagonal:1 offsetX:offsetX offsetY:offsetY scale:scale];
+        for (NSArray<NSValue *> *pts in h1) {
+            [strokes addObject:[self makeStrokeWithPoints:pts color:black sizePx:1.8 opacity:0.75]];
+        }
+        if (!isLightLineArt) {
+            NSArray<NSArray<NSValue *> *> *h2 = [self hatchPathsFromGray:gray width:gw height:gh threshold:75 spacing:13 diagonal:-1 offsetX:offsetX offsetY:offsetY scale:scale];
+            for (NSArray<NSValue *> *pts in h2) {
+                [strokes addObject:[self makeStrokeWithPoints:pts color:black sizePx:1.8 opacity:0.75]];
+            }
+        }
+    }
+
+    free(gray); free(edge); free(solidFill);
+    if (strokes.count > 4000) return [strokes subarrayWithRange:NSMakeRange(0, 4000)];
+    return strokes;
+}
+
+#pragma mark - Shared Path Tracing & Resampling Helpers
+
++ (NSArray<NSArray<NSValue *> *> *)tracePathsFromEdge:(const uint8_t *)edge
+                                                width:(int)gw
+                                               height:(int)gh
+                                              offsetX:(CGFloat)offsetX
+                                              offsetY:(CGFloat)offsetY
+                                                scale:(CGFloat)scale
+                                                  eps:(float)eps
+                                         resampleStep:(CGFloat)resampleStep
+                                             minChain:(NSUInteger)minChain {
     const int dx[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
     const int dy[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
-
+    int total = gw * gh;
     uint8_t *visited = (uint8_t *)calloc((size_t)total, 1);
     NSMutableArray<NSArray<NSValue *> *> *rawContours = [NSMutableArray array];
 
@@ -325,7 +702,6 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
                 for (int x = 1; x < gw - 1; x++) {
                     int idx = y * gw + x;
                     if (!edge[idx] || visited[idx]) continue;
-
                     if (pass == 0) {
                         int deg = 0;
                         for (int d = 0; d < 8; d++) {
@@ -334,72 +710,47 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
                         }
                         if (deg != 1) continue;
                     }
-
                     NSMutableArray<NSValue *> *chain = [NSMutableArray array];
-                    int cx = x, cy = y;
-                    int prevDir = -1;
-
+                    int cx = x, cy = y, prevDir = -1;
                     while (YES) {
                         visited[cy * gw + cx] = 1;
                         [chain addObject:[NSValue valueWithCGPoint:CGPointMake(cx, cy)]];
-
-                        int bestDir = -1;
-                        int bestScore = -999;
+                        int bestDir = -1, bestScore = -999;
                         for (int d = 0; d < 8; d++) {
-                            int nx = cx + dx[d];
-                            int ny = cy + dy[d];
+                            int nx = cx + dx[d], ny = cy + dy[d];
                             if (nx <= 0 || nx >= gw - 1 || ny <= 0 || ny >= gh - 1) continue;
                             int ni = ny * gw + nx;
                             if (!edge[ni] || visited[ni]) continue;
-
                             int score = 12;
                             if (prevDir >= 0) {
                                 int diff = abs(d - prevDir);
                                 if (diff > 4) diff = 8 - diff;
                                 score -= diff * 4;
                             }
-                            if (score > bestScore) {
-                                bestScore = score;
-                                bestDir = d;
-                            }
+                            if (score > bestScore) { bestScore = score; bestDir = d; }
                         }
-
                         if (bestDir < 0) break;
-                        cx += dx[bestDir];
-                        cy += dy[bestDir];
-                        prevDir = bestDir;
+                        cx += dx[bestDir]; cy += dy[bestDir]; prevDir = bestDir;
                         if (chain.count > 2400) break;
                     }
-
-                    // Preserve tiny details (nose dots, eyelashes, whiskers) >= 3px
-                    if (chain.count >= 3) {
-                        [rawContours addObject:chain];
-                    }
+                    if (chain.count >= minChain) [rawContours addObject:chain];
                 }
             }
         }
         free(visited);
     }
 
-    // Ultra-fine Douglas-Peucker + Chaikin smoothing + 1.2pt dense resampling
     NSMutableArray<NSArray<NSValue *> *> *contourStrokes = [NSMutableArray array];
-    float eps = (style == PPDrawStyleDetailed) ? 0.35f : 0.45f;
-
     for (NSArray<NSValue *> *chain in rawContours) {
         int n = (int)chain.count;
         PPFPoint *pts = (PPFPoint *)malloc((size_t)n * sizeof(PPFPoint));
         uint8_t *keep = (uint8_t *)calloc((size_t)n, 1);
-        if (!pts || !keep) {
-            free(pts); free(keep);
-            continue;
-        }
+        if (!pts || !keep) { free(pts); free(keep); continue; }
         for (int i = 0; i < n; i++) {
             CGPoint p = [chain[i] CGPointValue];
-            pts[i].x = (float)p.x;
-            pts[i].y = (float)p.y;
+            pts[i].x = (float)p.x; pts[i].y = (float)p.y;
         }
-        keep[0] = 1;
-        keep[n - 1] = 1;
+        keep[0] = 1; keep[n - 1] = 1;
         pp_douglasPeucker(pts, 0, n - 1, eps * eps, keep);
 
         NSMutableArray<NSValue *> *simp = [NSMutableArray array];
@@ -409,31 +760,22 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
                                                                       offsetY + pts[i].y * scale)]];
             }
         }
-        free(pts);
-        free(keep);
-
+        free(pts); free(keep);
         if (simp.count < 2) continue;
 
-        // 1 pass of Chaikin smoothing for silky hand-drawn curves
         NSMutableArray<NSValue *> *smooth = [NSMutableArray array];
         [smooth addObject:simp.firstObject];
         for (NSUInteger i = 0; i + 1 < simp.count; i++) {
-            CGPoint a = [simp[i] CGPointValue];
-            CGPoint b = [simp[i + 1] CGPointValue];
-            CGPoint q = CGPointMake(a.x * 0.75 + b.x * 0.25, a.y * 0.75 + b.y * 0.25);
-            CGPoint r = CGPointMake(a.x * 0.25 + b.x * 0.75, a.y * 0.25 + b.y * 0.75);
-            [smooth addObject:[NSValue valueWithCGPoint:q]];
-            [smooth addObject:[NSValue valueWithCGPoint:r]];
+            CGPoint a = [simp[i] CGPointValue], b = [simp[i + 1] CGPointValue];
+            [smooth addObject:[NSValue valueWithCGPoint:CGPointMake(a.x * 0.75 + b.x * 0.25, a.y * 0.75 + b.y * 0.25)]];
+            [smooth addObject:[NSValue valueWithCGPoint:CGPointMake(a.x * 0.25 + b.x * 0.75, a.y * 0.25 + b.y * 0.75)]];
         }
         [smooth addObject:simp.lastObject];
 
-        NSArray<NSValue *> *resampled = [self resampleStroke:smooth step:1.25];
-        if (resampled.count >= 2) {
-            [contourStrokes addObject:resampled];
-        }
+        NSArray<NSValue *> *resampled = [self resampleStroke:smooth step:resampleStep];
+        if (resampled.count >= 2) [contourStrokes addObject:resampled];
     }
 
-    // Artist ordering: longest 30% main silhouettes first, then nearest-neighbor details
     NSArray<NSArray<NSValue *> *> *sortedByLen = [contourStrokes sortedArrayUsingComparator:^NSComparisonResult(NSArray<NSValue *> *a, NSArray<NSValue *> *b) {
         if (a.count > b.count) return NSOrderedAscending;
         if (a.count < b.count) return NSOrderedDescending;
@@ -442,107 +784,50 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
 
     NSUInteger majorCount = MIN(sortedByLen.count, MAX((NSUInteger)20, (NSUInteger)(sortedByLen.count * 0.28)));
     NSMutableArray<NSArray<NSValue *> *> *ordered = [NSMutableArray array];
-    for (NSUInteger i = 0; i < majorCount; i++) {
-        [ordered addObject:sortedByLen[i]];
-    }
+    for (NSUInteger i = 0; i < majorCount; i++) [ordered addObject:sortedByLen[i]];
 
     NSMutableArray<NSArray<NSValue *> *> *rest = [NSMutableArray array];
-    for (NSUInteger i = majorCount; i < sortedByLen.count; i++) {
-        [rest addObject:sortedByLen[i]];
-    }
+    for (NSUInteger i = majorCount; i < sortedByLen.count; i++) [rest addObject:sortedByLen[i]];
 
-    CGPoint lastPt = ordered.lastObject.lastObject ? [ordered.lastObject.lastObject CGPointValue] : CGPointMake(CGRectGetMidX(drawRect), CGRectGetMidY(drawRect));
+    CGPoint lastPt = ordered.lastObject.lastObject ? [ordered.lastObject.lastObject CGPointValue] : CGPointZero;
     while (rest.count > 0) {
         NSUInteger bestIdx = 0;
         CGFloat bestD2 = CGFLOAT_MAX;
         BOOL reverseBest = NO;
         for (NSUInteger i = 0; i < rest.count; i++) {
             NSArray<NSValue *> *s = rest[i];
-            CGPoint pStart = [s.firstObject CGPointValue];
-            CGPoint pEnd = [s.lastObject CGPointValue];
+            CGPoint pStart = [s.firstObject CGPointValue], pEnd = [s.lastObject CGPointValue];
             CGFloat d1 = (pStart.x - lastPt.x) * (pStart.x - lastPt.x) + (pStart.y - lastPt.y) * (pStart.y - lastPt.y);
             CGFloat d2 = (pEnd.x - lastPt.x) * (pEnd.x - lastPt.x) + (pEnd.y - lastPt.y) * (pEnd.y - lastPt.y);
-            if (d1 < bestD2) {
-                bestD2 = d1;
-                bestIdx = i;
-                reverseBest = NO;
-            }
-            if (d2 < bestD2) {
-                bestD2 = d2;
-                bestIdx = i;
-                reverseBest = YES;
-            }
+            if (d1 < bestD2) { bestD2 = d1; bestIdx = i; reverseBest = NO; }
+            if (d2 < bestD2) { bestD2 = d2; bestIdx = i; reverseBest = YES; }
         }
         NSArray<NSValue *> *chosen = rest[bestIdx];
         [rest removeObjectAtIndex:bestIdx];
-        if (reverseBest) {
-            chosen = [[chosen reverseObjectEnumerator] allObjects];
-        }
+        if (reverseBest) chosen = [[chosen reverseObjectEnumerator] allObjects];
         [ordered addObject:chosen];
         lastPt = [chosen.lastObject CGPointValue];
-    }
-
-    // Fill thick solid black regions (pupils, bold upper eyelashes, dark choker) tightly
-    if (isLightLineArt) {
-        int fillSpacing = MAX(1, (int)round(1.1 / scale));
-        NSArray<NSArray<NSValue *> *> *solidStrokes = [self fillStrokesFromMask:solidFill
-                                                                          width:gw height:gh
-                                                                        spacing:fillSpacing
-                                                                        offsetX:offsetX offsetY:offsetY scale:scale];
-        [ordered addObjectsFromArray:solidStrokes];
-    }
-
-    // Optional sketch hatching for Sketch & Detailed modes
-    if (style == PPDrawStyleSketch || style == PPDrawStyleDetailed) {
-        int spacing1 = (style == PPDrawStyleDetailed) ? 10 : 12;
-        uint8_t dark1 = isLightLineArt ? 115 : 135;
-        NSArray<NSArray<NSValue *> *> *hatch1 = [self hatchStrokesFromGray:gray width:gw height:gh
-                                                                 threshold:dark1 spacing:spacing1
-                                                                  diagonal:1 offsetX:offsetX offsetY:offsetY scale:scale];
-        [ordered addObjectsFromArray:hatch1];
-
-        if (style == PPDrawStyleDetailed || !isLightLineArt) {
-            int spacing2 = (style == PPDrawStyleDetailed) ? 12 : 14;
-            uint8_t dark2 = 72;
-            NSArray<NSArray<NSValue *> *> *hatch2 = [self hatchStrokesFromGray:gray width:gw height:gh
-                                                                     threshold:dark2 spacing:spacing2
-                                                                      diagonal:-1 offsetX:offsetX offsetY:offsetY scale:scale];
-            [ordered addObjectsFromArray:hatch2];
-        }
-    }
-
-    free(gray);
-    free(edge);
-    free(solidFill);
-
-    NSUInteger maxStrokes = (style == PPDrawStyleDetailed) ? 4500 : 3500;
-    if (ordered.count > maxStrokes) {
-        return [ordered subarrayWithRange:NSMakeRange(0, maxStrokes)];
     }
     return ordered;
 }
 
-+ (NSArray<NSArray<NSValue *> *> *)fillStrokesFromMask:(const uint8_t *)mask
-                                                 width:(int)gw
-                                                height:(int)gh
-                                               spacing:(int)spacing
-                                               offsetX:(CGFloat)offsetX
-                                               offsetY:(CGFloat)offsetY
-                                                 scale:(CGFloat)scale {
++ (NSArray<NSArray<NSValue *> *> *)fillPathsFromMask:(const uint8_t *)mask
+                                               width:(int)gw
+                                              height:(int)gh
+                                             spacing:(int)spacing
+                                             offsetX:(CGFloat)offsetX
+                                             offsetY:(CGFloat)offsetY
+                                               scale:(CGFloat)scale {
     NSMutableArray<NSArray<NSValue *> *> *strokes = [NSMutableArray array];
     BOOL flip = NO;
     for (int k = 0; k < gw + gh; k += spacing) {
-        int xStart = MAX(1, k - (gh - 2));
-        int xEnd = MIN(gw - 2, k - 1);
-        int segStart = -1;
+        int xStart = MAX(1, k - (gh - 2)), xEnd = MIN(gw - 2, k - 1), segStart = -1;
         for (int x = xStart; x <= xEnd + 1; x++) {
             int y = k - x;
             BOOL on = (x <= xEnd && y >= 1 && y < gh - 1 && mask[y * gw + x] != 0);
-            if (on && segStart < 0) {
-                segStart = x;
-            } else if (!on && segStart >= 0) {
-                int segLen = x - segStart;
-                if (segLen >= 2) {
+            if (on && segStart < 0) segStart = x;
+            else if (!on && segStart >= 0) {
+                if (x - segStart >= 2) {
                     CGPoint p1 = CGPointMake(offsetX + segStart * scale, offsetY + (k - segStart) * scale);
                     CGPoint p2 = CGPointMake(offsetX + (x - 1) * scale, offsetY + (k - (x - 1)) * scale);
                     NSArray *raw = flip ? @[[NSValue valueWithCGPoint:p2], [NSValue valueWithCGPoint:p1]]
@@ -557,31 +842,26 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
     return strokes;
 }
 
-+ (NSArray<NSArray<NSValue *> *> *)hatchStrokesFromGray:(const uint8_t *)gray
-                                                  width:(int)gw
-                                                 height:(int)gh
-                                              threshold:(uint8_t)thresh
-                                                spacing:(int)spacing
-                                               diagonal:(int)dir
-                                                offsetX:(CGFloat)offsetX
-                                                offsetY:(CGFloat)offsetY
-                                                  scale:(CGFloat)scale {
++ (NSArray<NSArray<NSValue *> *> *)hatchPathsFromGray:(const uint8_t *)gray
+                                                width:(int)gw
+                                               height:(int)gh
+                                            threshold:(uint8_t)thresh
+                                              spacing:(int)spacing
+                                             diagonal:(int)dir
+                                              offsetX:(CGFloat)offsetX
+                                              offsetY:(CGFloat)offsetY
+                                                scale:(CGFloat)scale {
     NSMutableArray<NSArray<NSValue *> *> *strokes = [NSMutableArray array];
     BOOL flip = NO;
-
     if (dir > 0) {
         for (int k = 0; k < gw + gh; k += spacing) {
-            int xStart = MAX(1, k - (gh - 2));
-            int xEnd = MIN(gw - 2, k - 1);
-            int segStart = -1;
+            int xStart = MAX(1, k - (gh - 2)), xEnd = MIN(gw - 2, k - 1), segStart = -1;
             for (int x = xStart; x <= xEnd + 1; x++) {
                 int y = k - x;
                 BOOL dark = (x <= xEnd && y >= 1 && y < gh - 1 && gray[y * gw + x] < thresh);
-                if (dark && segStart < 0) {
-                    segStart = x;
-                } else if (!dark && segStart >= 0) {
-                    int segLen = x - segStart;
-                    if (segLen >= 5) {
+                if (dark && segStart < 0) segStart = x;
+                else if (!dark && segStart >= 0) {
+                    if (x - segStart >= 5) {
                         CGPoint p1 = CGPointMake(offsetX + segStart * scale, offsetY + (k - segStart) * scale);
                         CGPoint p2 = CGPointMake(offsetX + (x - 1) * scale, offsetY + (k - (x - 1)) * scale);
                         NSArray *raw = flip ? @[[NSValue valueWithCGPoint:p2], [NSValue valueWithCGPoint:p1]]
@@ -595,17 +875,13 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
         }
     } else {
         for (int k = -(gw - 2); k < gh; k += spacing) {
-            int xStart = MAX(1, 1 - k);
-            int xEnd = MIN(gw - 2, (gh - 2) - k);
-            int segStart = -1;
+            int xStart = MAX(1, 1 - k), xEnd = MIN(gw - 2, (gh - 2) - k), segStart = -1;
             for (int x = xStart; x <= xEnd + 1; x++) {
                 int y = x + k;
                 BOOL dark = (x <= xEnd && y >= 1 && y < gh - 1 && gray[y * gw + x] < thresh);
-                if (dark && segStart < 0) {
-                    segStart = x;
-                } else if (!dark && segStart >= 0) {
-                    int segLen = x - segStart;
-                    if (segLen >= 5) {
+                if (dark && segStart < 0) segStart = x;
+                else if (!dark && segStart >= 0) {
+                    if (x - segStart >= 5) {
                         CGPoint p1 = CGPointMake(offsetX + segStart * scale, offsetY + (segStart + k) * scale);
                         CGPoint p2 = CGPointMake(offsetX + (x - 1) * scale, offsetY + ((x - 1) + k) * scale);
                         NSArray *raw = flip ? @[[NSValue valueWithCGPoint:p2], [NSValue valueWithCGPoint:p1]]
@@ -626,11 +902,9 @@ static void pp_zhangSuenThinning(uint8_t *img, int w, int h, int maxIters) {
     NSMutableArray<NSValue *> *out = [NSMutableArray array];
     CGPoint prev = [pts.firstObject CGPointValue];
     [out addObject:[NSValue valueWithCGPoint:prev]];
-
     for (NSUInteger i = 1; i < pts.count; i++) {
         CGPoint curr = [pts[i] CGPointValue];
-        CGFloat dx = curr.x - prev.x;
-        CGFloat dy = curr.y - prev.y;
+        CGFloat dx = curr.x - prev.x, dy = curr.y - prev.y;
         CGFloat dist = hypot(dx, dy);
         if (dist < 0.35) continue;
         int steps = MAX(1, (int)ceil(dist / step));

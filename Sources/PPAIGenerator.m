@@ -61,9 +61,14 @@ static NSString * const kPPDefaultModel = @"black-forest-labs/FLUX.1-schnell";
         return;
     }
 
-    NSString *styleSuffix = (style == PPDrawStyleLineArt)
-        ? @", clean black ink line art illustration on pure white background, crisp outlines, anime manga style, no text, no watermark"
-        : @", detailed pencil sketch drawing on pure white background, clear outlines and shading, high contrast, no text, no watermark";
+    NSString *styleSuffix = @"";
+    if (style == PPDrawStyleColor1to1 || style == PPDrawStyleColorUltra) {
+        styleSuffix = @", vibrant high quality anime digital illustration, clean cel shading, crisp outlines, rich colors, no text, no watermark";
+    } else if (style == PPDrawStyleLineArt) {
+        styleSuffix = @", clean black ink line art illustration on pure white background, crisp outlines, anime manga style, no text, no watermark";
+    } else {
+        styleSuffix = @", detailed pencil sketch drawing on pure white background, clear outlines and shading, high contrast, no text, no watermark";
+    }
     NSString *fullPrompt = [NSString stringWithFormat:@"%@%@", prompt, styleSuffix];
 
     NSDictionary *payload = @{
